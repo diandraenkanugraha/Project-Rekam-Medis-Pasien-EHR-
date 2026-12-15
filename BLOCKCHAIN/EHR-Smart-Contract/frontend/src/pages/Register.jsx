@@ -8,7 +8,7 @@ import { short } from '../lib/format'
 import { useApp } from '../state'
 
 const EMPTY_P = { wallet: '', nama: '', nik: '', tglLahir: '', golDarah: '', alamat: '', noTelepon: '' }
-const EMPTY_E = { wallet: '', role: 'doctor', nama: '', nomorIzin: '', detail: '' }
+const EMPTY_E = { wallet: '', role: 'doctor', nama: '', nomorIzin: '', detail: '', hospital_id: '' }
 
 function validateP(f) {
   const e = {}
@@ -27,6 +27,7 @@ function validateE(f) {
   if (!f.wallet) e.wallet = 'Pilih wallet.'
   if (f.nama.trim().length < 3) e.nama = 'Nama minimal 3 karakter.'
   if (f.nomorIzin.trim().length < 4) e.nomorIzin = 'Nomor izin (STR/SIP) minimal 4 karakter.'
+  if (f.role === 'doctor' && !f.hospital_id) e.hospital_id = 'Pilih RS yang menaungi dokter ini.'
   if (f.detail.trim().length < 3) e.detail = f.role === 'doctor' ? 'Isi spesialisasi.' : 'Isi alamat rumah sakit.'
   return e
 }
@@ -52,6 +53,7 @@ export default function Register() {
   const [busy, setBusy] = useState(false)
   const [done, setDone] = useState(null)
   const isAuth = me?.role === 'authority'
+  const hospitals = accounts.filter(a => a.role === 'hospital')
   const errP = useMemo(() => validateP(p), [p])
   const errE = useMemo(() => validateE(en), [en])
   const err = tab === 'patient' ? errP : errE
@@ -114,13 +116,23 @@ export default function Register() {
                 <span className="label mb-1.5 block">Jenis</span>
                 <div className="grid grid-cols-2 gap-3">
                   {[['doctor', 'Dokter', Stethoscope], ['hospital', 'Rumah Sakit', Building2]].map(([k, l, Ic]) => (
-                    <button type="button" key={k} onClick={() => setEn(s => ({ ...s, role: k }))}
+                    <button type="button" key={k} onClick={() => setEn(s => ({ ...s, role: k, hospital_id: '' }))}
                       className={`flex items-center gap-3 rounded-2xl border p-4 text-left text-sm font-bold transition ${en.role === k ? 'border-teal-400 bg-white shadow-md' : 'border-white/80 bg-white/50 text-ink-500 hover:bg-white/80'}`}>
                       <Ic size={20} className={en.role === k ? 'text-teal-600' : ''} />{l}
                     </button>
                   ))}
                 </div>
               </div>
+              {en.role === 'doctor' && (
+                <div className="sm:col-span-2">
+                  <Field label="RS yang menaungi" error={show('hospital_id')} hint={hospitals.length ? 'Dokter wajib terafiliasi ke satu RS terdaftar. Akses yang diberi pasien ke RS berlaku untuk dokternya.' : 'Belum ada RS terdaftar. Daftarkan RS lebih dulu.'}>
+                    <select className={inputCls} value={en.hospital_id} onChange={upE('hospital_id')}>
+                      <option value="">Pilih RS…</option>
+                      {hospitals.map(h => <option key={h.id} value={h.id}>{h.name}</option>)}
+                    </select>
+                  </Field>
+                </div>
+              )}
               <Field label={en.role === 'doctor' ? 'Nama dokter' : 'Nama rumah sakit'} error={show('nama')}><input className={inputCls} value={en.nama} onChange={upE('nama')} placeholder={en.role === 'doctor' ? 'dr. Hamdan, M.Kom' : 'RS Siloam Cirebon'} /></Field>
               <Field label="Nomor izin (STR/SIP)" error={show('nomorIzin')}><input className={inputCls} value={en.nomorIzin} onChange={upE('nomorIzin')} placeholder="STR-3209-0001" /></Field>
               <div className="sm:col-span-2"><Field label={en.role === 'doctor' ? 'Spesialisasi' : 'Alamat rumah sakit'} error={show('detail')}><input className={inputCls} value={en.detail} onChange={upE('detail')} placeholder={en.role === 'doctor' ? 'Spesialis Penyakit Dalam' : 'Jl. Brigjen Dharsono, Cirebon'} /></Field></div>

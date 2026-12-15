@@ -1,0 +1,28 @@
+name: Slither Security Analysis
+
+# Modul 13, Bagian 2 Langkah 4: pindai kontrak dengan Slither setiap push dan pull request.
+# Pembaruan dari contoh modul: actions/checkout@v3 -> v4 dan slither-action@v0.3.0 -> v0.4.2 (rilis terbaru saat ditulis).
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repositori
+        uses: actions/checkout@v4
+
+      - name: Jalankan Slither
+        uses: crytic/slither-action@v0.4.2
+        with:
+          # Proyek Hardhat ada di BLOCKCHAIN/EHR-Smart-Contract. Aksi ini memasang dependensi npm dan menjalankan "npx hardhat compile" sendiri.
+          target: BLOCKCHAIN/EHR-Smart-Contract
+          # Node ditetapkan agar kompilasi Hardhat stabil (dokumentasi aksi menyarankan mengisi node-version).
+          node-version: 20
+          # Gagal HANYA bila ada temuan severity High (sesuai modul). Hasil audit lokal: 0 High, 18 Medium (false positive).
+          fail-on: high
+          # Penyaringan jalur (node_modules dan Lock.sol bawaan template) ada di slither.config.json, otomatis terbaca.

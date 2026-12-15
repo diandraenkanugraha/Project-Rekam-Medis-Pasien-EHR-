@@ -8,6 +8,7 @@ export const ROLE = {
   doctor: { label: 'Dokter', color: '#0d9488', soft: 'bg-teal-100 text-teal-700' },
   hospital: { label: 'Rumah Sakit', color: '#6366f1', soft: 'bg-indigo-100 text-indigo-700' },
   patient: { label: 'Pasien', color: '#f59e0b', soft: 'bg-amber-100 text-amber-700' },
+  family: { label: 'Keluarga', color: '#ec4899', soft: 'bg-pink-100 text-pink-700' },
   none: { label: 'Belum terdaftar', color: '#94a3b8', soft: 'bg-slate-100 text-slate-500' },
 }
 export const STATUS_COLORS = ['#94a3b8', '#38bdf8', '#14b8a6', '#2563eb']

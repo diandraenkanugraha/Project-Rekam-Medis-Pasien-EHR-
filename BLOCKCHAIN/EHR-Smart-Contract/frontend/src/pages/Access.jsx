@@ -23,6 +23,8 @@ function PatientView() {
   const [pending, setPending] = useState(null)
   const { data: ents, loading, reload } = usePoll(() => api.entities(actor), [actor], 5000)
   const active = (ents || []).filter(e => e.accessActive).length
+  // Dokter yang aksesnya datang dari RS yang menaunginya (bukan izin langsung)
+  const viaHospital = (e) => e.role === 'doctor' && e.accessActive && (ents || []).some(h => h.id === e.hospitalId && h.accessActive)
 
   const toggle = async (e) => {
     setPending(e.id)
@@ -47,19 +49,19 @@ function PatientView() {
                     <Avatar role={e.role} name={e.nama} size={48} />
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-base font-extrabold text-ink-900">{e.nama}</p>
-                      <p className="truncate text-xs text-ink-500">{ROLE[e.role].label} · {e.detail}</p>
+                      <p className="truncate text-xs text-ink-500">{ROLE[e.role].label} · {e.detail}{e.hospitalName ? ` · ${e.hospitalName}` : ''}</p>
                       <span className={`mt-2 inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-extrabold ${e.accessActive ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'}`}>
                         <span className={`h-1.5 w-1.5 rounded-full ${e.accessActive ? 'animate-pulse bg-emerald-500' : 'bg-slate-400'}`} />
-                        {e.accessActive ? 'AKSES AKTIF' : 'TIDAK ADA AKSES'}
+                        {e.accessActive ? (viaHospital(e) ? `AKTIF VIA ${e.hospitalName}` : 'AKSES AKTIF') : 'TIDAK ADA AKSES'}
                       </span>
                     </div>
-                    <Switch on={e.accessActive} busy={pending === e.id} onClick={() => toggle(e)} />
+                    <Switch on={e.accessActive} busy={pending === e.id || viaHospital(e)} onClick={() => toggle(e)} />
                   </Card>
                 </motion.div>
               ))}
             </div>
           )}
-      <p className="mt-5 flex items-start gap-2 text-xs leading-relaxed text-ink-500"><ShieldCheck size={15} className="mt-0.5 shrink-0 text-teal-600" />Setiap perubahan izin dikirim sebagai transaksi dan tercatat di blok baru. Mencabut izin langsung menutup akses dokter ke seluruh rekam medismu.</p>
+      <p className="mt-5 flex items-start gap-2 text-xs leading-relaxed text-ink-500"><ShieldCheck size={15} className="mt-0.5 shrink-0 text-teal-600" />Setiap perubahan izin dikirim sebagai transaksi dan tercatat di blok baru. Izin untuk RS berlaku untuk semua dokter yang dinaunginya; untuk menutupnya, cabut izin RS-nya. RS yang membuat sebuah rekam medis tetap memegang berkas itu (hanya baca) walaupun izinnya dicabut.</p>
     </div>
   )
 }

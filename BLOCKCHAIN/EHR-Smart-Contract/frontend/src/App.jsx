@@ -2,6 +2,7 @@ import { Route, Routes } from 'react-router-dom'
 import Layout from './components/Layout'
 import Access from './pages/Access'
 import AddRecord from './pages/AddRecord'
+import Family from './pages/Family'
 import ComingSoon from './pages/ComingSoon'
 import Dashboard from './pages/Dashboard'
 import PatientDetail from './pages/PatientDetail'
@@ -22,6 +23,7 @@ export default function App() {
         <Route path="records" element={<Records />} />
         <Route path="records/new" element={<AddRecord />} />
         <Route path="records/:id" element={<RecordDetail />} />
+        <Route path="family" element={<Family />} />
         <Route path="register" element={<Register />} />
         <Route path="access" element={<Access />} />
         <Route path="wallet" element={<Wallet />} />

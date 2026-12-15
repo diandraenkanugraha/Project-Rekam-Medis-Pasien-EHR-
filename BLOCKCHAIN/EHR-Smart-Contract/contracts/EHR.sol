@@ -3,9 +3,16 @@ pragma solidity ^0.8.24;
 
 import "@openzeppelin/contracts/token/ERC721/extensions/ERC721URIStorage.sol";
 
-/// @title EHR - Rekam Medis Pasien berbasis Blockchain (PoA) + Tokenisasi ERC-721
+/// @title EHR - Rekam Medis Pasien berbasis Blockchain (PoA) + Tokenisasi ERC-721 (v2)
 /// @notice Setiap rekam medis (MedicalRecord) ditokenisasi menjadi 1 NFT ERC-721.
 ///         tokenId == recordId, pemilik NFT awal == wallet pasien.
+///         PERAN (v2):
+///         - Authority : regulator. Hanya mendaftarkan pasien/dokter/RS. Tidak membaca & tidak menyetujui rekam medis.
+///         - Dokter/RS : mencatat rekam medis & mengubah status SENDIRI (msg.sender), atas izin pasien.
+///                       Dokter terafiliasi ke satu RS (hospitalId); akses ke RS berlaku untuk dokternya.
+///         - Pasien    : pemilik isi. Memberi/mencabut akses, menunjuk keluarga (hanya baca), memindahkan NFT.
+///         - Keluarga  : wallet tanpa peran lain; hanya membaca atas izin pasien.
+///         Kepemilikan NFT TIDAK memberi hak baca. Hak baca ditentukan akses pasien (+ RS pembuat sebagai pemegang berkas).
 ///         Data medis sensitif TIDAK disimpan di sini. Hanya hash, referensi off-chain,
 ///         status, akses, dan timestamp yang disimpan on-chain.
 contract EHR is ERC721URIStorage {
@@ -20,16 +27,6 @@ contract EHR is ERC721URIStorage {
     // =====================================================
     // 2. STRUCT
     // =====================================================
-
-    // Input registrasi pasien (dibungkus struct agar tidak "stack too deep")
-    struct PatientInput {
-        string nama;
-        string nik;
-        string tglLahir;
-        string alamat;
-        string golDarah;
-        string noTelepon;
-    }
 
     // Data pasien on-chain: hanya HASH, bukan data pribadi plaintext
     struct Patient {
@@ -50,6 +47,7 @@ contract EHR is ERC721URIStorage {
         string detail;      // spesialisasi (DOCTOR) atau alamat RS (HOSPITAL)
         bool verified;
         uint256 registeredAt;
+        bytes32 hospitalId; // DOCTOR: RS yang menaungi. HOSPITAL: 0x0
     }
 
     struct MedicalRecord {
@@ -61,6 +59,16 @@ contract EHR is ERC721URIStorage {
         string offChainRef;  // pointer ke penyimpanan off-chain (bukan isi data)
         RecordStatus status; // status terakhir
         uint256 createdAt;
+        uint256 updatedAt;
+        bytes32 hospitalId;  // RS pemegang berkas (RS pembuat, atau RS yang menaungi dokter pembuat)
+    }
+
+    // Tautan keluarga: pasien menunjuk wallet yang boleh MEMBACA. Bisa lewat penunjukan langsung
+    // atau permintaan dari wallet lain yang disetujui pasien (pending -> active).
+    struct FamilyLink {
+        bool active;
+        bool pending;
+        string relasi;       // keterangan singkat (mis. "Ibu"), bukan data sensitif
         uint256 updatedAt;
     }
 
@@ -82,7 +90,7 @@ contract EHR is ERC721URIStorage {
 
     mapping(bytes32 => Patient) private patients;
     mapping(bytes32 => Entity) private entities;
-    mapping(bytes32 => bool) private nikRegistered;       // keccak256(NIK)
+    mapping(bytes32 => bool) private nikRegistered;       // HMAC(NIK) dari backend (bukan keccak polos)
     mapping(bytes32 => bool) private licenseRegistered;   // keccak256(nomor_izin)
 
     // wallet -> id (0x0 = belum terdaftar)
@@ -96,6 +104,9 @@ contract EHR is ERC721URIStorage {
     // accessActive[patient_id][target_id] = true jika akses ACTIVE
     mapping(bytes32 => mapping(bytes32 => bool)) private accessActive;
 
+    // familyLinks[patient_id][wallet]
+    mapping(bytes32 => mapping(address => FamilyLink)) private familyLinks;
+
     // =====================================================
     // 4. EVENT (audit trail)
     // =====================================================
@@ -107,6 +118,10 @@ contract EHR is ERC721URIStorage {
     event RecordStatusUpdated(uint256 indexed recordId, RecordStatus previousStatus, RecordStatus newStatus, bytes32 indexed doctorId, uint256 timestamp);
     event AccessGranted(bytes32 indexed patientId, bytes32 indexed targetId, uint256 timestamp);
     event AccessRevoked(bytes32 indexed patientId, bytes32 indexed targetId, uint256 timestamp);
+    event FamilyRequested(bytes32 indexed patientId, address indexed wallet, string relasi, uint256 timestamp);
+    event FamilyGranted(bytes32 indexed patientId, address indexed wallet, string relasi, uint256 timestamp);
+    event FamilyRequestRejected(bytes32 indexed patientId, address indexed wallet, uint256 timestamp);
+    event FamilyRevoked(bytes32 indexed patientId, address indexed wallet, uint256 timestamp);
 
     // =====================================================
     // 5. CUSTOM ERROR
@@ -129,6 +144,10 @@ contract EHR is ERC721URIStorage {
     error NoActiveAccess();                     // "Tidak ada akses aktif"
     error InvalidStatusTransition(RecordStatus from, RecordStatus to);
     error NoHistory();                          // "Belum ada riwayat"
+    error NotMedicalStaff();                    // "Hanya dokter/RS terdaftar yang boleh mencatat"
+    error InvalidHospital();                    // "RS tidak valid untuk dokter ini"
+    error RequestAlreadyPending();              // "Permintaan sudah menunggu"
+    error NoPendingRequest();                   // "Tidak ada permintaan"
 
     // =====================================================
     // 6. CONSTRUCTOR & MODIFIER
@@ -170,39 +189,35 @@ contract EHR is ERC721URIStorage {
     // =====================================================
 
     /// A1. registerPatient
-    function registerPatient(address _wallet, PatientInput calldata _input)
+    /// PERBAIKAN AUDIT (temuan F1): kontrak TIDAK lagi menerima data pribadi mentah. Argumen fungsi
+    /// tersimpan permanen di calldata transaksi (publik), jadi yang dikirim hanya dua HASH berkunci
+    /// yang dihitung backend: _nikHash = HMAC(kunci_rahasia, NIK) dan _profileHash = HMAC(kunci_rahasia, profil).
+    /// Format NIK (16 digit) dan kelengkapan isian divalidasi backend sebelum hash dibuat.
+    function registerPatient(address _wallet, bytes32 _nikHash, bytes32 _profileHash)
         external
         onlyAuthority
         returns (bytes32 patientId)
     {
         if (_wallet == address(0)) revert InvalidAddress();
-        _required(_input.nama, "nama");
-        if (bytes(_input.nik).length != 16) revert InvalidInput("NIK harus 16 karakter");
-        _required(_input.tglLahir, "tgl_lahir");
-        _required(_input.alamat, "alamat");
-        _required(_input.golDarah, "gol_darah");
-        _required(_input.noTelepon, "no_telepon");
+        if (_nikHash == bytes32(0) || _profileHash == bytes32(0)) revert InvalidInput("hash kosong");
 
-        bytes32 nikHash = keccak256(bytes(_input.nik));
-        if (nikRegistered[nikHash]) revert PatientAlreadyRegistered();
+        if (nikRegistered[_nikHash]) revert PatientAlreadyRegistered();
         if (patientIdOf[_wallet] != bytes32(0) || entityIdOf[_wallet] != bytes32(0)) {
             revert WalletAlreadyUsed();
         }
 
-        // patient_id = HASH(NIK + timestamp)
-        patientId = keccak256(abi.encodePacked(nikHash, block.timestamp));
+        // patient_id = HASH(HMAC(NIK) + timestamp)
+        patientId = keccak256(abi.encodePacked(_nikHash, block.timestamp));
 
         patients[patientId] = Patient({
             id: patientId,
             wallet: _wallet,
-            nikHash: nikHash,
-            profileHash: keccak256(abi.encode(
-                _input.nama, _input.tglLahir, _input.alamat, _input.golDarah, _input.noTelepon
-            )),
+            nikHash: _nikHash,
+            profileHash: _profileHash,
             registeredAt: block.timestamp
         });
 
-        nikRegistered[nikHash] = true;
+        nikRegistered[_nikHash] = true;
         patientIdOf[_wallet] = patientId;
 
         emit PatientRegistered(patientId, _wallet, msg.sender, block.timestamp);
@@ -214,13 +229,22 @@ contract EHR is ERC721URIStorage {
         string calldata _nama,
         string calldata _nomorIzin,
         string calldata _detail,
-        Role _role
+        Role _role,
+        bytes32 _hospitalId
     ) external onlyAuthority returns (bytes32 entityId) {
         if (_wallet == address(0)) revert InvalidAddress();
         if (_role != Role.DOCTOR && _role != Role.HOSPITAL) revert InvalidInput("role");
         _required(_nama, "nama");
         _required(_nomorIzin, "nomor_izin");
         _required(_detail, "spesialisasi/alamat_rs");
+
+        // Dokter WAJIB dinaungi satu RS terverifikasi; RS tidak punya RS induk.
+        if (_role == Role.DOCTOR) {
+            Entity storage h = entities[_hospitalId];
+            if (h.id == bytes32(0) || h.role != Role.HOSPITAL || !h.verified) revert InvalidHospital();
+        } else if (_hospitalId != bytes32(0)) {
+            revert InvalidHospital();
+        }
 
         bytes32 licenseHash = keccak256(bytes(_nomorIzin));
         if (licenseRegistered[licenseHash]) revert EntityAlreadyRegistered();
@@ -239,11 +263,15 @@ contract EHR is ERC721URIStorage {
             nomorIzin: _nomorIzin,
             detail: _detail,
             verified: true,   // didaftarkan & divalidasi authority = terverifikasi
-            registeredAt: block.timestamp
+            registeredAt: block.timestamp,
+            hospitalId: _hospitalId
         });
 
         licenseRegistered[licenseHash] = true;
         entityIdOf[_wallet] = entityId;
+        // SMT invarian 4: dokter selalu dinaungi RS (hospitalId != 0); RS tidak pernah punya RS induk (== 0)
+        assert(_role != Role.DOCTOR || entities[entityId].hospitalId != bytes32(0));
+        assert(_role != Role.HOSPITAL || entities[entityId].hospitalId == bytes32(0));
 
         emit EntityRegistered(entityId, _wallet, _role, msg.sender, block.timestamp);
     }
@@ -252,44 +280,50 @@ contract EHR is ERC721URIStorage {
     // B. PENGELOLAAN REKAM MEDIS
     // =====================================================
 
-    /// B1. createRecord
+    /// B1. createRecord - dipanggil LANGSUNG oleh dokter/RS (msg.sender), bukan Authority.
+    /// Pembuat tidak bisa dipalsukan karena diambil dari msg.sender. Wajib ada izin akses pasien.
     /// Enkripsi dilakukan off-chain (backend). Contract hanya menerima HASH + referensi.
     function createRecord(
         bytes32 _patientId,
-        bytes32 _doctorId,
         bytes32 _dataHash,
         string calldata _offChainRef,
         string calldata _metadata
-    ) external onlyAuthority returns (uint256 recordId) {
-        if (!_isVerifiedDoctor(_doctorId)) revert DoctorNotFound();
+    ) external returns (uint256 recordId) {
+        bytes32 creatorId = _staffIdOf(msg.sender);
         if (patients[_patientId].id == bytes32(0)) revert PatientNotFound();
-        if (!accessActive[_patientId][_doctorId]) revert AccessDenied();
+        if (!_entityHasAccess(_patientId, creatorId)) revert AccessDenied();
         if (_dataHash == bytes32(0)) revert InvalidInput("data_hash");
         if (bytes(_offChainRef).length == 0) revert InvalidInput("offChainRef");
 
         // Ambil Token ID, lalu naikkan untuk token berikutnya
         recordId = nextTokenId;
         nextTokenId++;
+        // SMT invarian 2a: penghitung naik tepat satu per rekam medis
+        assert(nextTokenId == recordId + 1);
 
         records[recordId] = MedicalRecord({
             id: recordId,
             patientId: _patientId,
-            doctorId: _doctorId,
+            doctorId: creatorId,
             metadata: _metadata,
             dataHash: _dataHash,
             offChainRef: _offChainRef,
             status: RecordStatus.ADDED,
             createdAt: block.timestamp,
-            updatedAt: block.timestamp
+            updatedAt: block.timestamp,
+            hospitalId: _hospitalOf(creatorId)
         });
 
         patientRecordIds[_patientId].push(recordId);
+        // SMT invarian 2b: rekam medis tersimpan di bawah ID-nya sendiri dan tercatat sebagai yang terakhir milik pasien
+        assert(records[recordId].id == recordId);
+        assert(patientRecordIds[_patientId][patientRecordIds[_patientId].length - 1] == recordId);
 
         // Tokenisasi: mint NFT ke wallet pasien (dilakukan terakhir, setelah semua state tersimpan)
         // _metadata menjadi tokenURI, jadi HARUS berisi info aman (non-sensitif)
         mint(patients[_patientId].wallet, recordId, _metadata);
 
-        emit RecordCreated(recordId, _patientId, _doctorId, _dataHash, block.timestamp);
+        emit RecordCreated(recordId, _patientId, creatorId, _dataHash, block.timestamp);
     }
 
     /// Membuat NFT dan menyimpan metadata URI-nya (pola dari modul)
@@ -298,16 +332,15 @@ contract EHR is ERC721URIStorage {
         _setTokenURI(tokenId, metadataURI);
     }
 
-    /// B2. updateRecordStatus
+    /// B2. updateRecordStatus - dipanggil LANGSUNG oleh dokter/RS yang punya akses.
     function updateRecordStatus(
         uint256 _recordId,
-        bytes32 _doctorId,
         RecordStatus _newStatus
-    ) external onlyAuthority {
+    ) external {
+        bytes32 staffId = _staffIdOf(msg.sender);
         MedicalRecord storage rec = records[_recordId];
         if (rec.id == 0) revert RecordNotFound();
-        if (!_isVerifiedDoctor(_doctorId)) revert DoctorNotFound();
-        if (!accessActive[rec.patientId][_doctorId]) revert AccessDenied();
+        if (!_entityHasAccess(rec.patientId, staffId)) revert AccessDenied();
 
         RecordStatus current = rec.status;
 
@@ -318,15 +351,18 @@ contract EHR is ERC721URIStorage {
 
         rec.status = _newStatus;
         rec.updatedAt = block.timestamp;
+        // SMT invarian 1: status tidak pernah mundur/melompat; selalu tepat satu langkah dan tidak melewati DISCHARGED
+        assert(uint8(rec.status) == uint8(current) + 1);
+        assert(uint8(rec.status) <= uint8(RecordStatus.DISCHARGED));
 
         statusHistory[_recordId].push(StatusChange({
             previousStatus: current,
             newStatus: _newStatus,
-            doctorId: _doctorId,
+            doctorId: staffId,
             timestamp: block.timestamp
         }));
 
-        emit RecordStatusUpdated(_recordId, current, _newStatus, _doctorId, block.timestamp);
+        emit RecordStatusUpdated(_recordId, current, _newStatus, staffId, block.timestamp);
     }
 
     // =====================================================
@@ -357,8 +393,95 @@ contract EHR is ERC721URIStorage {
         emit AccessRevoked(_patientId, _targetId, block.timestamp);
     }
 
+    /// Akses efektif: izin untuk entitas itu sendiri, ATAU izin untuk RS yang menaunginya.
     function hasAccess(bytes32 _targetId, bytes32 _patientId) public view returns (bool) {
-        return accessActive[_patientId][_targetId];
+        return _entityHasAccess(_patientId, _targetId);
+    }
+
+    // -----------------------------------------------------
+    // C3. KELUARGA (hanya baca). Semua dipanggil dari wallet pasien, kecuali requestFamilyAccess.
+    // -----------------------------------------------------
+
+    /// Pasien menunjuk wallet keluarga secara langsung (seperti mengisi formulir persetujuan umum).
+    function grantFamily(address _wallet, string calldata _relasi) external {
+        bytes32 pid = _callerPatient();
+        if (_wallet == address(0) || _wallet == msg.sender) revert InvalidAddress();
+        if (patientIdOf[_wallet] != bytes32(0) || entityIdOf[_wallet] != bytes32(0)) revert InvalidTarget();
+        _requiredMax(_relasi, "relasi", 40);
+
+        FamilyLink storage l = familyLinks[pid][_wallet];
+        if (l.active) revert AccessAlreadyActive();
+        l.active = true;
+        l.pending = false;
+        l.relasi = _relasi;
+        l.updatedAt = block.timestamp;
+        // SMT invarian 3: tautan keluarga tidak pernah active DAN pending sekaligus
+        assert(!(l.active && l.pending));
+
+        emit FamilyGranted(pid, _wallet, _relasi, block.timestamp);
+    }
+
+    /// Orang yang belum ada di daftar meminta izin. Pasien yang memutuskan (setujui/tolak).
+    function requestFamilyAccess(bytes32 _patientId, string calldata _relasi) external {
+        if (patients[_patientId].id == bytes32(0)) revert PatientNotFound();
+        // Pasien, dokter, dan RS tidak boleh menjadi "keluarga" (satu wallet satu peran)
+        if (patientIdOf[msg.sender] != bytes32(0) || entityIdOf[msg.sender] != bytes32(0)) revert InvalidTarget();
+        _requiredMax(_relasi, "relasi", 40);
+
+        FamilyLink storage l = familyLinks[_patientId][msg.sender];
+        if (l.active) revert AccessAlreadyActive();
+        if (l.pending) revert RequestAlreadyPending();
+        l.pending = true;
+        l.relasi = _relasi;
+        l.updatedAt = block.timestamp;
+        // SMT invarian 3: tautan keluarga tidak pernah active DAN pending sekaligus
+        assert(!(l.active && l.pending));
+
+        emit FamilyRequested(_patientId, msg.sender, _relasi, block.timestamp);
+    }
+
+    function approveFamilyRequest(address _wallet) external {
+        bytes32 pid = _callerPatient();
+        FamilyLink storage l = familyLinks[pid][_wallet];
+        if (!l.pending) revert NoPendingRequest();
+        l.pending = false;
+        l.active = true;
+        l.updatedAt = block.timestamp;
+        // SMT invarian 3: tautan keluarga tidak pernah active DAN pending sekaligus
+        assert(!(l.active && l.pending));
+
+        emit FamilyGranted(pid, _wallet, l.relasi, block.timestamp);
+    }
+
+    function rejectFamilyRequest(address _wallet) external {
+        bytes32 pid = _callerPatient();
+        FamilyLink storage l = familyLinks[pid][_wallet];
+        if (!l.pending) revert NoPendingRequest();
+        l.pending = false;
+        l.updatedAt = block.timestamp;
+        // SMT invarian 3: tautan keluarga tidak pernah active DAN pending sekaligus
+        assert(!(l.active && l.pending));
+
+        emit FamilyRequestRejected(pid, _wallet, block.timestamp);
+    }
+
+    function revokeFamily(address _wallet) external {
+        bytes32 pid = _callerPatient();
+        FamilyLink storage l = familyLinks[pid][_wallet];
+        if (!l.active) revert NoActiveAccess();
+        l.active = false;
+        l.updatedAt = block.timestamp;
+        // SMT invarian 3: tautan keluarga tidak pernah active DAN pending sekaligus
+        assert(!(l.active && l.pending));
+
+        emit FamilyRevoked(pid, _wallet, block.timestamp);
+    }
+
+    /// Status tautan keluarga. Hanya pasien pemilik data atau wallet yang bersangkutan yang boleh melihat.
+    function getFamilyLink(bytes32 _patientId, address _wallet) external view returns (FamilyLink memory) {
+        if (patientIdOf[msg.sender] != _patientId && msg.sender != _wallet) revert AccessDenied();
+        if (_patientId == bytes32(0)) revert PatientNotFound();
+        return familyLinks[_patientId][_wallet];
     }
 
     // =====================================================
@@ -373,7 +496,7 @@ contract EHR is ERC721URIStorage {
     {
         MedicalRecord memory rec = records[_recordId];
         if (rec.id == 0) revert RecordNotFound();
-        if (!_canRead(rec.patientId, msg.sender)) revert AccessDenied();
+        if (!_canReadRecord(rec, msg.sender)) revert AccessDenied();
         return rec;
     }
 
@@ -393,7 +516,7 @@ contract EHR is ERC721URIStorage {
     {
         MedicalRecord storage rec = records[_recordId];
         if (rec.id == 0) revert RecordNotFound();
-        if (!_canRead(rec.patientId, msg.sender)) revert AccessDenied();
+        if (!_canReadRecord(rec, msg.sender)) revert AccessDenied();
         return rec.dataHash == _offChainDataHash;
     }
 
@@ -405,25 +528,41 @@ contract EHR is ERC721URIStorage {
     {
         MedicalRecord storage rec = records[_recordId];
         if (rec.id == 0) revert RecordNotFound();
-        if (!_canRead(rec.patientId, msg.sender)) revert AccessDenied();
+        if (!_canReadRecord(rec, msg.sender)) revert AccessDenied();
         return statusHistory[_recordId];
     }
 
-    /// D2. getPatientHistory - urut timestamp ASC (record ditambah berurutan)
+    /// D2. getPatientHistory - urut timestamp ASC (record ditambah berurutan).
+    /// Pasien, keluarga, dan entitas berakses melihat SEMUA rekam medis pasien.
+    /// RS pembuat tanpa izin aktif hanya melihat rekam medis yang dibuat di RS-nya.
     function getPatientHistory(bytes32 _patientId)
         external
         view
         returns (MedicalRecord[] memory)
     {
         if (patients[_patientId].id == bytes32(0)) revert PatientNotFound();
-        if (!_canRead(_patientId, msg.sender)) revert AccessDenied();
+
+        bool full = _hasFullRead(_patientId, msg.sender);
+        bytes32 hosp = full ? bytes32(0) : _hospitalOf(entityIdOf[msg.sender]);
+        if (!full && hosp == bytes32(0)) revert AccessDenied();
 
         uint256[] storage ids = patientRecordIds[_patientId];
-        if (ids.length == 0) revert NoHistory();
-
-        MedicalRecord[] memory history = new MedicalRecord[](ids.length);
+        uint256 n = 0;
         for (uint256 i = 0; i < ids.length; i++) {
-            history[i] = records[ids[i]];
+            if (full || records[ids[i]].hospitalId == hosp) n++;
+        }
+        if (n == 0) {
+            if (full) revert NoHistory();
+            revert AccessDenied();
+        }
+
+        MedicalRecord[] memory history = new MedicalRecord[](n);
+        uint256 k = 0;
+        for (uint256 i = 0; i < ids.length; i++) {
+            if (full || records[ids[i]].hospitalId == hosp) {
+                history[k] = records[ids[i]];
+                k++;
+            }
         }
         return history;
     }
@@ -445,15 +584,54 @@ contract EHR is ERC721URIStorage {
         if (bytes(_value).length == 0) revert InvalidInput(_field);
     }
 
-    function _isVerifiedDoctor(bytes32 _id) internal view returns (bool) {
-        Entity storage e = entities[_id];
-        return e.id != bytes32(0) && e.role == Role.DOCTOR && e.verified;
+    // Validasi string wajib diisi dan tidak lebih dari _max byte
+    function _requiredMax(string calldata _value, string memory _field, uint256 _max) internal pure {
+        if (bytes(_value).length == 0 || bytes(_value).length > _max) revert InvalidInput(_field);
     }
 
-    // Pasien pemilik data, atau entity yang diberi akses aktif
-    function _canRead(bytes32 _patientId, address _caller) internal view returns (bool) {
+    // Pemanggil harus pasien terdaftar; mengembalikan patientId-nya
+    function _callerPatient() internal view returns (bytes32 pid) {
+        pid = patientIdOf[msg.sender];
+        if (pid == bytes32(0)) revert NotPatient();
+    }
+
+    // Pemanggil harus dokter/RS terverifikasi; mengembalikan entityId-nya
+    function _staffIdOf(address _caller) internal view returns (bytes32 eid) {
+        eid = entityIdOf[_caller];
+        Entity storage e = entities[eid];
+        if (eid == bytes32(0) || !e.verified || (e.role != Role.DOCTOR && e.role != Role.HOSPITAL)) {
+            revert NotMedicalStaff();
+        }
+    }
+
+    // RS pemegang berkas: RS itu sendiri, atau RS yang menaungi dokter. 0x0 bila bukan entitas.
+    function _hospitalOf(bytes32 _eid) internal view returns (bytes32) {
+        Entity storage e = entities[_eid];
+        if (e.role == Role.HOSPITAL) return _eid;
+        if (e.role == Role.DOCTOR) return e.hospitalId;
+        return bytes32(0);
+    }
+
+    // Izin untuk entitas itu sendiri, atau untuk RS yang menaunginya
+    function _entityHasAccess(bytes32 _patientId, bytes32 _eid) internal view returns (bool) {
+        if (_eid == bytes32(0)) return false;
+        if (accessActive[_patientId][_eid]) return true;
+        bytes32 h = entities[_eid].hospitalId;
+        return h != bytes32(0) && accessActive[_patientId][h];
+    }
+
+    // Baca SEMUA rekam medis pasien: pasien sendiri, keluarga yang disetujui, atau entitas berakses
+    function _hasFullRead(bytes32 _patientId, address _caller) internal view returns (bool) {
+        if (_patientId == bytes32(0)) return false;
         if (patientIdOf[_caller] == _patientId) return true;
-        bytes32 eid = entityIdOf[_caller];
-        return eid != bytes32(0) && accessActive[_patientId][eid];
+        if (familyLinks[_patientId][_caller].active) return true;
+        return _entityHasAccess(_patientId, entityIdOf[_caller]);
+    }
+
+    // Baca SATU rekam medis: hak baca penuh, atau RS pemegang berkas (termasuk dokternya)
+    function _canReadRecord(MedicalRecord memory _rec, address _caller) internal view returns (bool) {
+        if (_hasFullRead(_rec.patientId, _caller)) return true;
+        bytes32 h = _hospitalOf(entityIdOf[_caller]);
+        return h != bytes32(0) && h == _rec.hospitalId;
     }
 }

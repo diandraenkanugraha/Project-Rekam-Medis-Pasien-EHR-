@@ -44,12 +44,12 @@ export default function RecordDetail() {
     )
   }
 
-  const canWrite = ['doctor', 'hospital', 'authority'].includes(me?.role) && r.status < 3
+  const canWrite = ['doctor', 'hospital'].includes(me?.role) && r.status < 3
   const isOwner = me?.address === r.owner
   const others = accounts.filter(a => a.address !== r.owner)
 
   const nextStatus = () => runTx(`Status menjadi ${STATUS_LABEL[r.status + 1]}`,
-    () => api.updateStatus(r.id, { actor, new_status: r.status + 1, doctor_id: r.doctorId })).then(reload).catch(() => {})
+    () => api.updateStatus(r.id, { actor, new_status: r.status + 1 })).then(reload).catch(() => {})
   const doTransfer = () => runTx(`Transfer NFT #${r.id}`, () => api.transfer(r.id, { actor, to }))
     .then(() => { setShowTransfer(false); setTo(''); reload() }).catch(() => {})
 
@@ -71,7 +71,7 @@ export default function RecordDetail() {
             <div className="flex flex-wrap items-center gap-3">
               <div className="min-w-0 flex-1">
                 <h1 className="text-2xl font-extrabold tracking-tight text-ink-900">Rekam Medis #{r.id}</h1>
-                <p className="text-sm text-ink-500">{r.patientName} · {r.doctorName}</p>
+                <p className="text-sm text-ink-500">{r.patientName} · {r.doctorName}{r.hospitalName ? ` · RS pemegang berkas: ${r.hospitalName}` : ''}</p>
               </div>
               <StatusBadge status={r.status} />
             </div>

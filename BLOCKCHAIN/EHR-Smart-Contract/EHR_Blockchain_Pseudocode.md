@@ -1,3 +1,4 @@
+⚠ DESAIN AWAL (v1). Kontrak yang aktif adalah v2: dokter/RS mencatat sendiri, Authority hanya registrasi. Lihat EHR_Project_Memory.md.
 # EHR Blockchain — Pseudocode Smart Contract (PoA)
 
 ## GLOBAL RULES

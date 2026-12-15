@@ -1,11 +1,12 @@
 import { AnimatePresence, motion } from 'framer-motion'
-import { Activity, FilePlus2, FileText, KeyRound, LayoutDashboard, Menu, QrCode, ShieldCheck, UserPlus, Users, Wallet, X } from 'lucide-react'
+import { Activity, FilePlus2, FileText, KeyRound, LayoutDashboard, Menu, Heart, QrCode, ShieldCheck, UserPlus, Users, Wallet, X } from 'lucide-react'
 import { useState } from 'react'
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import { useApp } from '../state'
 import AccountSwitcher from './AccountSwitcher'
 import TxToast from './TxToast'
 import OfflineScreen from './OfflineScreen'
+import ConnectScreen from './ConnectScreen'
 
 export function Logo({ size = 40 }) {
   return (
@@ -24,17 +25,19 @@ function menuFor(me) {
     profile: { to: me?.id ? `/patients/${me.id}` : '/patients', icon: Users, label: 'Profil Saya' },
     records: { to: '/records', icon: FileText, label: 'Medical Record' },
     add: { to: '/records/new', icon: FilePlus2, label: 'Add Medical Record' },
+    family: { to: '/family', icon: Heart, label: 'Keluarga' },
     register: { to: '/register', icon: UserPlus, label: 'Registrasi' },
     access: { to: '/access', icon: KeyRound, label: 'Access Management' },
     wallet: { to: '/wallet', icon: Wallet, label: 'Wallet & Transaction' },
     verify: { to: '/verify', icon: QrCode, label: 'Verifikasi' },
   }
   const by = {
-    authority: ['dash', 'patients', 'register', 'records', 'add', 'wallet', 'verify'],
+    authority: ['dash', 'patients', 'register', 'records', 'wallet', 'verify'],
     doctor: ['dash', 'patients', 'records', 'add', 'wallet', 'verify'],
-    hospital: ['dash', 'patients', 'records', 'wallet', 'verify'],
-    patient: ['dash', 'profile', 'records', 'access', 'wallet', 'verify'],
-    none: ['dash', 'wallet', 'verify'],
+    hospital: ['dash', 'patients', 'records', 'add', 'wallet', 'verify'],
+    patient: ['dash', 'profile', 'records', 'access', 'family', 'wallet', 'verify'],
+    family: ['dash', 'patients', 'records', 'family', 'wallet', 'verify'],
+    none: ['dash', 'family', 'wallet', 'verify'],
   }
   return (by[me?.role] || by.none).map(k => all[k])
 }
@@ -58,10 +61,12 @@ function Nav({ items, onNavigate }) {
 }
 
 export default function Layout() {
-  const { me, health, error, booting } = useApp()
+  const { me, health, error, booting, walletState } = useApp()
   const [open, setOpen] = useState(false)
   const loc = useLocation()
   const items = menuFor(me)
+  // Verifikasi publik boleh tanpa dompet; halaman lain butuh MetaMask yang siap.
+  const needWallet = walletState !== 'ready' && !loc.pathname.startsWith('/verify')
 
   const side = (
     <div className="flex h-full flex-col">
@@ -119,7 +124,7 @@ export default function Layout() {
             // Animasi masuk saja (tanpa menunggu animasi keluar) supaya perpindahan halaman tidak pernah macet.
             <motion.div key={loc.pathname} initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.32, ease: [0.22, 1, 0.36, 1] }}>
-              <Outlet />
+              {needWallet ? <ConnectScreen /> : <Outlet />}
             </motion.div>
           )}
         </main>

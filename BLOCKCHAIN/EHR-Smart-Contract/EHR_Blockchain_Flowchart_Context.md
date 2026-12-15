@@ -1,3 +1,5 @@
+⚠ DESAIN AWAL (v1). Kontrak yang aktif adalah v2: dokter/RS mencatat sendiri, Authority hanya registrasi. Lihat EHR_Project_Memory.md.
+
 # EHR Blockchain — Flowchart Specification (PoA)
 
 > Ringkasan token-efficient dari flowchart utama. Gunakan dokumen ini sebagai konteks implementasi 8 fungsi smart contract.

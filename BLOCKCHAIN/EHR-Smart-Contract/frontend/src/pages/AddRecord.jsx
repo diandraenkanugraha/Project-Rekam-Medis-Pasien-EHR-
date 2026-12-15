@@ -10,7 +10,7 @@ import { usePoll } from '../lib/usePoll'
 import { useApp } from '../state'
 
 const MAX_PDF = 5 * 1024 * 1024
-const EMPTY = { patient: '', doctor: '', diagnosis: '', lab: '', resep: '', meta: '' }
+const EMPTY = { patient: '', diagnosis: '', lab: '', resep: '', meta: '' }
 
 async function sha256Hex(buf) {
   const h = await crypto.subtle.digest('SHA-256', buf)
@@ -19,7 +19,7 @@ async function sha256Hex(buf) {
 
 export default function AddRecord() {
   const { me, actor, runTx } = useApp()
-  const isDoc = me?.role === 'doctor', isAuth = me?.role === 'authority'
+  const isStaff = me?.role === 'doctor' || me?.role === 'hospital'
   const [f, setF] = useState(EMPTY)
   const [file, setFile] = useState(null)       // { obj, name, size, hash }
   const [fileErr, setFileErr] = useState('')
@@ -31,26 +31,23 @@ export default function AddRecord() {
   const inputRef = useRef(null)
 
   const { data: patients } = usePoll(() => api.patients(actor), [actor], 8000)
-  const { data: ents } = usePoll(() => api.entities(actor), [actor], 10000)
-  const doctors = (ents || []).filter(e => e.role === 'doctor')
-  const doctorId = isDoc ? me.id : f.doctor
+  const doctorId = me?.id
   const { data: pd } = usePoll(() => (f.patient ? api.patient(f.patient, actor) : Promise.resolve(null)), [f.patient, actor], 6000)
   const access = pd && doctorId ? pd.access.find(a => a.id === doctorId)?.active : undefined
   const patient = (patients || []).find(p => p.id === f.patient)
-  const doctor = isDoc ? me : doctors.find(d => d.id === f.doctor)
+  const doctor = me
 
   const errors = useMemo(() => {
     const e = {}
     if (!f.patient) e.patient = 'Pilih pasien.'
-    if (isAuth && !f.doctor) e.doctor = 'Pilih dokter yang memeriksa.'
     if (f.diagnosis.trim().length < 3) e.diagnosis = 'Diagnosis minimal 3 karakter.'
     if (f.lab.trim().length < 3) e.lab = 'Hasil laboratorium minimal 3 karakter.'
     if (f.resep.trim().length < 3) e.resep = 'Resep obat minimal 3 karakter.'
     if (!f.meta.trim()) e.meta = 'Metadata wajib diisi.'
     else if (f.meta.length > 80) e.meta = 'Metadata maksimal 80 karakter.'
-    if (f.patient && doctorId && access === false) e.access = 'Dokter ini belum diberi izin akses oleh pasien. Pasien harus menekan Grant Access dulu.'
+    if (f.patient && doctorId && access === false) e.access = 'Kamu (atau RS yang menaungimu) belum diberi izin akses oleh pasien. Pasien harus memberi akses dulu.'
     return e
-  }, [f, isAuth, doctorId, access])
+  }, [f, doctorId, access])
   const show = (k) => (tried ? errors[k] : undefined)
   const up = (k) => (e) => setF(s => ({ ...s, [k]: e.target.value }))
 
@@ -74,7 +71,6 @@ export default function AddRecord() {
     if (Object.keys(errors).length || busy) return
     const fd = new FormData()
     fd.append('actor', actor); fd.append('patient_id', f.patient)
-    if (isAuth) fd.append('doctor_id', f.doctor)
     fd.append('diagnosis', f.diagnosis); fd.append('hasil_lab', f.lab); fd.append('resep_obat', f.resep); fd.append('metadata', f.meta)
     if (file) fd.append('file', file.obj, file.name)
     setBusy(true)
@@ -86,19 +82,19 @@ export default function AddRecord() {
     finally { setBusy(false) }
   }
 
-  if (!isDoc && !isAuth) {
+  if (!isStaff) {
     return (
       <Card className="mx-auto mt-10 max-w-lg p-8 text-center">
         <div className="mx-auto mb-3 grid h-14 w-14 place-items-center rounded-2xl bg-amber-100 text-amber-600"><Lock size={26} /></div>
-        <h2 className="text-lg font-extrabold text-ink-900">Hanya untuk dokter</h2>
-        <p className="mt-2 text-sm text-ink-500">Rekam medis dibuat oleh dokter (atau Authority atas nama dokter). Ganti akun lewat pemilih di kanan atas.</p>
+        <h2 className="text-lg font-extrabold text-ink-900">Hanya untuk dokter atau RS</h2>
+        <p className="mt-2 text-sm text-ink-500">Rekam medis dicatat oleh dokter atau RS terdaftar yang sudah diberi izin pasien. Authority hanya mendaftarkan identitas dan tidak mencatat rekam medis. Ganti akun lewat pemilih di kanan atas.</p>
       </Card>
     )
   }
 
   return (
     <div className="mx-auto max-w-[1100px]">
-      <PageHead icon={FilePlus2} title="Add Medical Record" sub="Isi hasil pemeriksaan. Data dienkripsi di luar rantai, hash-nya dicatat di blockchain, lalu NFT dicetak untuk pasien." />
+      <PageHead icon={FilePlus2} title="Add Medical Record" sub="Isi hasil pemeriksaan. Data dienkripsi di luar rantai, hash-nya dicatat di blockchain, lalu NFT dicetak untuk pasien. Kamu menandatangani transaksinya sendiri di MetaMask." />
 
       <div className="grid items-start gap-6 lg:grid-cols-[1fr_330px]">
         <Card className="p-6 lg:p-7">
@@ -110,23 +106,14 @@ export default function AddRecord() {
                   {(patients || []).map(p => <option key={p.id} value={p.id}>{p.nama || short(p.wallet)}</option>)}
                 </select>
               </Field>
-              {isAuth ? (
-                <Field label="Dokter pemeriksa" error={show('doctor')}>
-                  <select className={inputCls} value={f.doctor} onChange={up('doctor')}>
-                    <option value="">Pilih dokter…</option>
-                    {doctors.map(d => <option key={d.id} value={d.id}>{d.nama}</option>)}
-                  </select>
-                </Field>
-              ) : (
-                <Field label="Dokter pemeriksa"><div className={`${inputCls} !bg-white/50`}>{me.name}</div></Field>
-              )}
+              <Field label="Pencatat" hint={me?.hospitalName ? `Dinaungi ${me.hospitalName}` : undefined}><div className={`${inputCls} !bg-white/50`}>{me?.name}</div></Field>
             </div>
 
             {f.patient && doctorId && access !== undefined && (
               <motion.div initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }}
                 className={`flex items-center gap-3 rounded-2xl p-3.5 text-sm font-bold ${access ? 'bg-emerald-50 text-emerald-800' : 'bg-rose-50 text-rose-700'}`}>
                 {access ? <CheckCircle2 size={20} /> : <XCircle size={20} />}
-                {access ? 'Izin akses aktif. Dokter boleh mencatat rekam medis untuk pasien ini.' : 'Belum ada izin akses dari pasien. Transaksi akan ditolak kontrak.'}
+                {access ? 'Izin akses aktif. Kamu boleh mencatat rekam medis untuk pasien ini.' : 'Belum ada izin akses dari pasien. Transaksi akan ditolak kontrak.'}
               </motion.div>
             )}
 
@@ -169,7 +156,7 @@ export default function AddRecord() {
             {tried && errors.access && <p className="rounded-2xl bg-rose-50 p-3 text-xs font-bold text-rose-600">{errors.access}</p>}
             <div className="flex flex-wrap items-center gap-3 pt-1">
               <button type="submit" disabled={busy} className="btn btn-primary disabled:cursor-not-allowed disabled:opacity-60">
-                {busy ? <Loader2 size={17} className="animate-spin" /> : <ShieldCheck size={17} />}{busy ? 'Menunggu konfirmasi…' : 'Simpan ke blockchain'}
+                {busy ? <Loader2 size={17} className="animate-spin" /> : <ShieldCheck size={17} />}{busy ? 'Menunggu tanda tangan MetaMask…' : 'Tanda tangani & simpan'}
               </button>
               {tried && Object.keys(errors).length > 0 && <span className="text-xs font-bold text-rose-500">Periksa {Object.keys(errors).length} isian yang belum valid.</span>}
             </div>

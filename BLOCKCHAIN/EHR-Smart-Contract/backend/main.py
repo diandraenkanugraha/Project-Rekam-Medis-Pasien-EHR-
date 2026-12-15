@@ -11,15 +11,23 @@ Prinsip penting:
   form dokter lewat akun Authority, sedangkan kontrak tetap memeriksa dokter + izin pasiennya.
 - Data sensitif dienkripsi (Fernet) dan disimpan off-chain di offchain_store/. Yang masuk blockchain: hash-nya.
 """
+import base64
+import contextvars
 import hashlib
+import hmac
 import json
+import os
 import re
+import secrets
 import time
-from datetime import datetime
+from datetime import datetime, timezone
+from http.cookies import SimpleCookie
 from pathlib import Path
 
 from cryptography.fernet import Fernet
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from eth_account import Account
+from eth_account.messages import encode_defunct
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel
@@ -60,9 +68,81 @@ ERR = {
     "NoActiveAccess": "Tidak ada akses aktif untuk dicabut.",
     "InvalidStatusTransition": "Transisi status tidak valid. Urutannya harus maju satu langkah.",
     "NoHistory": "Belum ada riwayat rekam medis.",
+    "NotMedicalStaff": "Hanya dokter atau RS terdaftar yang boleh mencatat rekam medis.",
+    "InvalidHospital": "Dokter wajib dinaungi satu RS yang valid (RS tidak boleh punya RS induk).",
+    "RequestAlreadyPending": "Permintaan akses sudah dikirim dan menunggu keputusan pasien.",
+    "NoPendingRequest": "Tidak ada permintaan akses yang menunggu.",
     "ERC721InsufficientApproval": "Transfer ditolak: akun ini bukan pemilik NFT.",
     "ERC721NonexistentToken": "Token ID belum ada.",
 }
+
+# ---------------------------------------------------------
+# SESI LOGIN (perbaikan audit S3): identitas pembaca dibuktikan dengan tanda tangan MetaMask
+# ---------------------------------------------------------
+# Alur: GET /api/auth/nonce -> pengguna menandatangani pesan (personal_sign, tanpa gas) -> POST /api/auth/login
+# -> backend memverifikasi tanda tangan lalu menaruh cookie sesi HttpOnly + SameSite=Strict yang ditandatangani server
+# (HMAC). Cookie berisi daftar alamat yang sudah membuktikan diri beserta masa berlakunya (1x tanda tangan per akun).
+# JavaScript halaman tidak bisa membaca cookie ini, sehingga pencurian lewat XSS tidak bisa membawa sesi pergi.
+SESSION_TTL = 8 * 3600                                   # detik; 8 jam
+COOKIE_NAME = "ehr_session"
+COOKIE_SECURE = os.environ.get("EHR_COOKIE_SECURE", "0") == "1"   # WAJIB "1" saat deploy (HTTPS)
+AUTHED = contextvars.ContextVar("authed", default={})     # {alamat_huruf_kecil: waktu_kedaluwarsa}
+
+
+def auth_key():
+    """Kunci HMAC untuk menandatangani cookie sesi. Disimpan di offchain_store (di-ignore git)."""
+    f = STORE / ".auth.key"
+    if not f.exists():
+        f.write_bytes(secrets.token_bytes(32))
+    return f.read_bytes()
+
+
+def _sig(payload):
+    return hmac.new(auth_key(), payload, hashlib.sha256).hexdigest()
+
+
+def make_session(addrs):
+    p = base64.urlsafe_b64encode(json.dumps(addrs, sort_keys=True, separators=(",", ":")).encode()).decode()
+    return p + "." + _sig(p.encode())
+
+
+def read_session(value):
+    """Cookie -> {alamat: exp} yang MASIH berlaku. Cookie rusak/dipalsukan -> {}."""
+    try:
+        p, sig = value.rsplit(".", 1)
+        if not hmac.compare_digest(sig, _sig(p.encode())):
+            return {}
+        d = json.loads(base64.urlsafe_b64decode(p.encode()))
+        now = time.time()
+        return {str(a).lower(): int(e) for a, e in d.items() if isinstance(e, (int, float)) and e > now}
+    except Exception:
+        return {}
+
+
+def authed(a):
+    return AUTHED.get().get(str(a).lower(), 0) > time.time()
+
+
+class SessionMiddleware:
+    """ASGI murni: membaca cookie sesi tiap permintaan dan menaruh hasilnya di AUTHED untuk endpoint."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        raw = dict(scope["headers"]).get(b"cookie", b"").decode("latin-1")
+        c = SimpleCookie()
+        try:
+            c.load(raw)
+        except Exception:
+            pass
+        token = AUTHED.set(read_session(c[COOKIE_NAME].value) if COOKIE_NAME in c else {})
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            AUTHED.reset(token)
+
 
 w3 = Web3(Web3.HTTPProvider(RPC_URL, request_kwargs={"timeout": 15}))
 app = FastAPI(title="EHR Blockchain API", version="1.0")
@@ -72,6 +152,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(SessionMiddleware)
 
 
 # ---------------------------------------------------------
@@ -162,6 +243,25 @@ def cipher():
     return Fernet(key.read_bytes())
 
 
+def hmac_key():
+    """Kunci rahasia HMAC (32 byte) untuk hash NIK/profil yang dikirim ke kontrak. Disimpan di offchain_store (di-ignore git)."""
+    key = STORE / ".hmac.key"
+    if not key.exists():
+        key.write_bytes(secrets.token_bytes(32))
+    return key.read_bytes()
+
+
+def nik_hash(nik):
+    """HMAC-SHA256(kunci, NIK). Tidak bisa ditebak lewat brute force tanpa kunci, tetapi deterministik
+    (NIK yang sama -> hash sama) sehingga kontrak tetap bisa menolak pendaftaran ganda."""
+    return hmac.new(hmac_key(), nik.encode(), hashlib.sha256).digest()
+
+
+def profile_hash(profile):
+    """HMAC-SHA256 atas profil kanonik (JSON berurut). Penanda keutuhan profil off-chain."""
+    return hmac.new(hmac_key(), json.dumps(profile, sort_keys=True).encode(), hashlib.sha256).digest()
+
+
 def addr(a):
     """Validasi: alamat harus salah satu akun Hardhat (akun yang bisa menandatangani)."""
     try:
@@ -170,6 +270,14 @@ def addr(a):
         raise ApiError("Alamat wallet tidak valid.", "InvalidAddress")
     if x not in w3.eth.accounts:
         raise ApiError("Wallet ini bukan akun bawaan Hardhat, jadi belum bisa dipakai di demo ini.", "UnknownAccount")
+    return x
+
+
+def who(a):
+    """Seperti addr(), tetapi alamat ini HARUS sudah membuktikan kepemilikan lewat tanda tangan (sesi login)."""
+    x = addr(a)
+    if not authed(x):
+        raise ApiError("Belum masuk untuk akun ini. Tanda tangani pesan login di MetaMask.", "NotAuthenticated", 401)
     return x
 
 
@@ -230,8 +338,10 @@ def load_profile(pid_hex):
 @memo
 def entity_dict(c, eid):
     e = c.functions.getEntity(eid).call()
+    hosp = hx(e[8]) if e[8] != ZERO32 else None
     return {"id": hx(e[0]), "wallet": e[1], "role": "doctor" if e[2] == 1 else "hospital",
-            "nama": e[3], "nomorIzin": e[4], "detail": e[5], "verified": e[6]}
+            "nama": e[3], "nomorIzin": e[4], "detail": e[5], "verified": e[6],
+            "hospitalId": hosp, "hospitalName": c.functions.getEntity(e[8]).call()[3] if hosp else None}
 
 
 @memo
@@ -247,15 +357,30 @@ def role_info(c, a):
     if eid != ZERO32:
         e = entity_dict(c, eid)
         return {**base, "role": e["role"], "label": "Dokter" if e["role"] == "doctor" else "Rumah Sakit",
-                "name": e["nama"], "id": e["id"]}
+                "name": e["nama"], "id": e["id"], "hospitalId": e["hospitalId"], "hospitalName": e["hospitalName"]}
+    if family_patients(c, a):
+        return {**base, "role": "family", "label": "Keluarga", "name": "Keluarga", "id": None}
     return {**base, "role": "none", "label": "Belum terdaftar", "name": "Belum terdaftar", "id": None}
 
 
-def authority_account(c):
-    for a in w3.eth.accounts:
-        if c.functions.isAuthority(a).call():
-            return a
-    raise ApiError("Tidak ada akun authority.", "NoAuthority", 500)
+def public_role_info(c, a, reveal=None):
+    """role_info untuk endpoint yang bisa dipanggil TANPA login: nama pasien disamarkan kecuali alamat itu sudah login
+    di sesi ini. role_info di-cache per blok lintas sesi, jadi penyamaran sengaja dilakukan DI LUAR cache."""
+    info = dict(role_info(c, a))
+    if info["role"] == "patient" and not (authed(a) if reveal is None else reveal):
+        info["name"] = "Pasien"
+    return info
+
+
+@memo
+def family_patients(c, a):
+    """Pasien yang MENUNJUK wallet ini sebagai keluarga (tautan aktif). Dibaca dengan wallet ini sebagai msg.sender."""
+    out = []
+    for _, pid in all_patients(c):
+        link = c.functions.getFamilyLink(pid, a).call({"from": a})
+        if link[0]:
+            out.append((pid, link[2]))
+    return out
 
 
 @memo
@@ -285,6 +410,7 @@ def rec_dict(c, r, names=None):
         "offChainRef": r[5], "status": r[6], "statusLabel": STATUS[r[6]],
         "createdAt": ts(r[7]), "updatedAt": ts(r[8]),
         "patientName": names.get(hx(r[1])), "doctorName": names.get(hx(r[2])),
+        "hospitalId": hx(r[9]), "hospitalName": names.get(hx(r[9])),
     }
 
 
@@ -305,6 +431,17 @@ def history_as(c, pid, caller):
         return c.functions.getPatientHistory(pid).call({"from": caller})
     except Exception as e:
         if err_name(e) == "NoHistory":
+            return []
+        raise
+
+
+@memo
+def visible_history(c, pid, caller):
+    """Rekam medis pasien yang BOLEH dibaca caller (penuh, atau hanya yang dibuat di RS-nya). Tak boleh -> []."""
+    try:
+        return history_as(c, pid, caller)
+    except Exception as e:
+        if err_name(e) == "AccessDenied":
             return []
         raise
 
@@ -335,31 +472,91 @@ def token_ids(c):
 # ---------------------------------------------------------
 # TRANSAKSI
 # ---------------------------------------------------------
-def send_tx(fn, sender, label):
-    c = contract()
-    try:
-        h = fn.transact({"from": sender})
-        rc = w3.eth.wait_for_transaction_receipt(h, timeout=30)
-    except ApiError:
-        raise
-    except Exception as e:
-        name, msg = explain(e)
-        raise ApiError(msg, name or "TxFailed")
-    if rc.status != 1:
-        raise ApiError("Transaksi gagal di blockchain.", "TxFailed")
-    blk = w3.eth.get_block(rc.blockNumber)
-    return {
-        "ok": True, "label": label, "txHash": hx(h), "blockNumber": rc.blockNumber,
-        "blockHash": hx(blk["hash"]), "gasUsed": rc.gasUsed, "from": sender,
-        "to": c.address, "timestamp": ts(blk["timestamp"]),
-        "steps": ["Input diterima", "Validasi kontrak lolos", "Authority menandatangani",
-                  f"Blok #{rc.blockNumber} ditambahkan", "Selesai"],
-    }, rc
-
-
 # ---------------------------------------------------------
 # ENDPOINT: STATUS
 # ---------------------------------------------------------
+# ---------------------------------------------------------
+# ENDPOINT: LOGIN BERTANDA TANGAN
+# ---------------------------------------------------------
+_nonces = {}      # nonce -> (alamat huruf kecil, kedaluwarsa, pesan). Sekali pakai. Cukup untuk 1 proses uvicorn.
+
+
+def login_message(a, nonce, exp):
+    waktu = datetime.fromtimestamp(exp, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    return ("MediChain EHR - masuk\n"
+            f"Akun: {a}\n"
+            "Menandatangani pesan ini hanya membuktikan kamu pemilik akun. Tidak ada biaya gas dan tidak ada transaksi.\n"
+            f"Nonce: {nonce}\n"
+            f"Berlaku sampai: {waktu} UTC")
+
+
+@app.get("/api/auth/nonce")
+def auth_nonce(address: str = Query(...)):
+    a = addr(address)
+    now = time.time()
+    for k in [k for k, v in _nonces.items() if v[1] < now]:
+        _nonces.pop(k, None)
+    if len(_nonces) > 500:
+        _nonces.clear()
+    n = secrets.token_hex(16)
+    exp = now + 300
+    msg = login_message(a, n, exp)
+    _nonces[n] = (a.lower(), exp, msg)
+    return {"nonce": n, "message": msg}
+
+
+class LoginIn(BaseModel):
+    address: str
+    nonce: str
+    signature: str
+
+
+def _set_session(response, addrs):
+    response.set_cookie(COOKIE_NAME, make_session(addrs), max_age=SESSION_TTL, httponly=True,
+                        samesite="strict", secure=COOKIE_SECURE, path="/")
+
+
+@app.post("/api/auth/login")
+def auth_login(p: LoginIn, response: Response):
+    a = addr(p.address)
+    rec = _nonces.pop(p.nonce, None)                    # sekali pakai: tak bisa diputar ulang
+    if not rec or rec[0] != a.lower() or rec[1] < time.time():
+        raise ApiError("Pesan login tidak valid atau sudah kedaluwarsa. Coba masuk lagi.", "BadNonce", 401)
+    try:
+        signer = Account.recover_message(encode_defunct(text=rec[2]), signature=p.signature)
+    except Exception:
+        raise ApiError("Tanda tangan tidak valid.", "BadSignature", 401)
+    if signer.lower() != a.lower():
+        raise ApiError("Tanda tangan bukan berasal dari akun ini.", "BadSignature", 401)
+    sess = dict(AUTHED.get())
+    sess[a.lower()] = int(time.time() + SESSION_TTL)
+    _set_session(response, sess)
+    return {"address": a, "expiresAt": sess[a.lower()], "authenticated": sess}
+
+
+@app.get("/api/auth/session")
+def auth_session():
+    return {"authenticated": dict(AUTHED.get())}
+
+
+class LogoutIn(BaseModel):
+    address: str | None = None
+
+
+@app.post("/api/auth/logout")
+def auth_logout(p: LogoutIn, response: Response):
+    sess = dict(AUTHED.get())
+    if p.address:
+        sess.pop(p.address.lower(), None)
+    else:
+        sess = {}
+    if sess:
+        _set_session(response, sess)
+    else:
+        response.delete_cookie(COOKIE_NAME, path="/")
+    return {"authenticated": sess}
+
+
 @app.get("/api/health")
 def health():
     c = contract()
@@ -375,7 +572,7 @@ def accounts():
     c = contract()
     out = []
     for a in w3.eth.accounts:
-        info = dict(role_info(c, a))
+        info = dict(public_role_info(c, a))
         info["balance"] = float(w3.from_wei(w3.eth.get_balance(a), "ether"))
         info["nfts"] = c.functions.balanceOf(a).call()
         out.append(info)
@@ -418,7 +615,7 @@ def network():
     c = contract()
     nodes, pats, ents = [], all_patients(c), all_entities(c)
     for a in w3.eth.accounts:
-        info = role_info(c, a)
+        info = public_role_info(c, a)
         if info["role"] != "none":
             nodes.append({"id": info["id"] or a, "address": a, "role": info["role"], "name": info["name"]})
     edges = [{"from": hx(pid), "to": e["id"]} for _, pid in pats for e in ents
@@ -443,7 +640,7 @@ def recent_txs(c, limit):
             sender = Web3.to_checksum_address(tx["from"])
             out.append({
                 "hash": hx(tx["hash"]), "block": n, "method": method, "ok": rc.status == 1,
-                "from": sender, "fromName": role_info(c, sender)["name"], "gasUsed": rc.gasUsed,
+                "from": sender, "fromName": public_role_info(c, sender, reveal=False)["name"], "gasUsed": rc.gasUsed,
                 "timestamp": ts(blk["timestamp"]),
             })
             if len(out) >= limit:
@@ -468,14 +665,16 @@ def can_see_patient(c, actor, pid):
     if me["role"] == "patient":
         return me["id"] == hx(pid)
     if me["role"] in ("doctor", "hospital"):
-        return has_access(c, b32(me["id"]), pid)
+        return has_access(c, b32(me["id"]), pid) or len(visible_history(c, pid, actor)) > 0
+    if me["role"] == "family":
+        return any(p == pid for p, _ in family_patients(c, actor))
     return False
 
 
 @app.get("/api/patients")
 def patients(actor: str = Query(...)):
     c = contract()
-    actor = addr(actor)
+    actor = who(actor)
     ents = all_entities(c)
     recs = aggregate_records(c)
     out = []
@@ -495,7 +694,7 @@ def patients(actor: str = Query(...)):
 @app.get("/api/patients/{patient_id}")
 def patient_detail(patient_id: str, actor: str = Query(...)):
     c = contract()
-    actor = addr(actor)
+    actor = who(actor)
     pid = b32(patient_id)
     wallet = next((a for a, p in all_patients(c) if p == pid), None)
     if wallet is None:
@@ -530,25 +729,7 @@ class PatientIn(BaseModel):
     noTelepon: str
 
 
-@app.post("/api/patients")
-def register_patient(p: PatientIn):
-    c = contract()
-    actor, wallet = addr(p.actor), addr(p.wallet)
-    if not re.fullmatch(r"\d{16}", p.nik):
-        raise ApiError("NIK harus tepat 16 digit angka.", "InvalidInput")
-    for k, v in (("Nama", p.nama), ("Tanggal lahir", p.tglLahir), ("Alamat", p.alamat), ("Golongan darah", p.golDarah)):
-        if not v.strip():
-            raise ApiError(f"{k} wajib diisi.", "InvalidInput")
-    if not re.fullmatch(r"[0-9+]{8,16}", p.noTelepon):
-        raise ApiError("No. telepon harus 8-16 digit.", "InvalidInput")
-    tx, _ = send_tx(c.functions.registerPatient(wallet, (p.nama, p.nik, p.tglLahir, p.alamat, p.golDarah, p.noTelepon)),
-                    actor, "Pasien terdaftar")
-    pid = hx(c.functions.patientIdOf(wallet).call())
-    save_profile(pid, {"nama": p.nama, "tglLahir": p.tglLahir, "alamat": p.alamat,
-                       "golDarah": p.golDarah, "noTelepon": p.noTelepon,
-                       "nikMasked": p.nik[:4] + "********" + p.nik[-4:]})
-    _memo.clear()          # profil baru tersimpan setelah blok terbentuk: buang cache nama yang basi
-    return {**tx, "patientId": pid}
+
 
 
 # ---------------------------------------------------------
@@ -557,7 +738,7 @@ def register_patient(p: PatientIn):
 @app.get("/api/entities")
 def entities(actor: str = Query(...)):
     c = contract()
-    actor = addr(actor)
+    actor = who(actor)
     me = role_info(c, actor)
     out = []
     for e in all_entities(c):
@@ -575,20 +756,10 @@ class EntityIn(BaseModel):
     nama: str
     nomorIzin: str
     detail: str
+    hospital_id: str = ""    # wajib untuk dokter: RS yang menaungi
 
 
-@app.post("/api/entities")
-def register_entity(p: EntityIn):
-    c = contract()
-    actor, wallet = addr(p.actor), addr(p.wallet)
-    if p.role not in ("doctor", "hospital"):
-        raise ApiError("Peran harus doctor atau hospital.", "InvalidInput")
-    for k, v in (("Nama", p.nama), ("Nomor izin", p.nomorIzin), ("Spesialisasi/alamat", p.detail)):
-        if not v.strip():
-            raise ApiError(f"{k} wajib diisi.", "InvalidInput")
-    tx, _ = send_tx(c.functions.registerEntity(wallet, p.nama, p.nomorIzin, p.detail, 1 if p.role == "doctor" else 2),
-                    actor, "Dokter terdaftar" if p.role == "doctor" else "Rumah sakit terdaftar")
-    return {**tx, "entityId": hx(c.functions.entityIdOf(wallet).call())}
+
 
 
 # ---------------------------------------------------------
@@ -597,7 +768,7 @@ def register_entity(p: EntityIn):
 @app.get("/api/records")
 def records(actor: str = Query(...)):
     c = contract()
-    actor = addr(actor)
+    actor = who(actor)
     me = role_info(c, actor)
     names = name_map(c)
     if me["role"] == "authority":
@@ -611,8 +782,10 @@ def records(actor: str = Query(...)):
         recs = list(history_as(c, b32(me["id"]), actor))
     elif me["role"] in ("doctor", "hospital"):
         for _, pid in all_patients(c):
-            if has_access(c, b32(me["id"]), pid):
-                recs += list(history_as(c, pid, actor))
+            recs += list(visible_history(c, pid, actor))
+    elif me["role"] == "family":
+        for pid, _ in family_patients(c, actor):
+            recs += list(visible_history(c, pid, actor))
     out = []
     for r in sorted(recs, key=lambda r: r[0]):
         d = rec_dict(c, r, names)
@@ -624,7 +797,7 @@ def records(actor: str = Query(...)):
 @app.get("/api/records/{record_id}")
 def record_detail(record_id: int, actor: str = Query(...)):
     c = contract()
-    actor = addr(actor)
+    actor = who(actor)
     try:
         rec = c.functions.getRecord(record_id).call({"from": actor})
         hist = c.functions.getStatusHistory(record_id).call({"from": actor})
@@ -657,7 +830,7 @@ def record_detail(record_id: int, actor: str = Query(...)):
 @app.get("/api/records/{record_id}/attachment")
 def record_attachment(record_id: int, actor: str = Query(...)):
     c = contract()
-    actor = addr(actor)
+    actor = who(actor)
     try:
         rec = c.functions.getRecord(record_id).call({"from": actor})
     except Exception as e:
@@ -675,79 +848,13 @@ def record_attachment(record_id: int, actor: str = Query(...)):
                     headers={"Content-Disposition": f'inline; filename="{att["nama"]}"'})
 
 
-def _doctor_for(c, me, doctor_id):
-    """Dokter/RS memakai ID-nya sendiri. Authority wajib memilih doctor_id."""
-    if me["role"] in ("doctor", "hospital"):
-        return b32(me["id"])
-    if me["role"] == "authority":
-        if not doctor_id:
-            raise ApiError("Authority harus memilih dokter.", "InvalidInput")
-        return b32(doctor_id)
-    raise ApiError("Hanya dokter/RS atau authority yang boleh melakukan ini.", "Forbidden", 403)
-
-
-@app.post("/api/records")
-async def create_record(
-    actor: str = Form(...), patient_id: str = Form(...), doctor_id: str = Form(""),
-    diagnosis: str = Form(...), hasil_lab: str = Form(...), resep_obat: str = Form(...),
-    metadata: str = Form(...), file: UploadFile | None = File(None),
-):
-    c = contract()
-    actor = addr(actor)
-    me = role_info(c, actor)
-    for k, v in (("Diagnosis", diagnosis), ("Hasil lab", hasil_lab), ("Resep obat", resep_obat), ("Metadata", metadata)):
-        if not v.strip():
-            raise ApiError(f"{k} wajib diisi.", "InvalidInput")
-    if len(metadata) > 80:
-        raise ApiError("Metadata maksimal 80 karakter (metadata ini publik, jangan isi data sensitif).", "InvalidInput")
-    pid, did = b32(patient_id), _doctor_for(c, me, doctor_id)
-
-    payload = {"diagnosis": diagnosis, "hasil_lab": hasil_lab, "resep_obat": resep_obat}
-    att_file = None
-    if file is not None and file.filename:
-        pdf = await file.read()
-        if not pdf.startswith(b"%PDF"):
-            raise ApiError("Lampiran harus berupa file PDF.", "InvalidInput")
-        if len(pdf) > MAX_PDF:
-            raise ApiError("Ukuran PDF maksimal 5 MB.", "InvalidInput")
-        sha = hashlib.sha256(pdf).hexdigest()
-        att_file = STORE / f"{sha}.pdf.enc"
-        att_file.write_bytes(cipher().encrypt(pdf))
-        payload["lampiran"] = {"nama": Path(file.filename).name, "sha256": sha, "size": len(pdf), "file": att_file.name}
-
-    enc = cipher().encrypt(json.dumps(payload).encode())
-    dh = Web3.keccak(enc)
-    f = STORE / (hx(dh)[2:] + ".enc")
-    f.write_bytes(enc)
-    try:
-        tx, rc = send_tx(c.functions.createRecord(pid, did, dh, "local://" + f.name, metadata),
-                         authority_account(c), "Rekam medis dibuat dan NFT dicetak")
-    except ApiError:
-        f.unlink(missing_ok=True)
-        if att_file:
-            att_file.unlink(missing_ok=True)
-        raise
-    rid = c.events.RecordCreated().process_receipt(rc)[0]["args"]["recordId"]
-    return {**tx, "recordId": rid, "dataHash": hx(dh), "attachment": payload.get("lampiran")}
-
-
 class StatusIn(BaseModel):
     actor: str
     new_status: int
     doctor_id: str = ""
 
 
-@app.post("/api/records/{record_id}/status")
-def update_status(record_id: int, p: StatusIn):
-    c = contract()
-    actor = addr(p.actor)
-    me = role_info(c, actor)
-    if p.new_status not in (1, 2, 3):
-        raise ApiError("Status baru harus DIAGNOSED, TREATED, atau DISCHARGED.", "InvalidInput")
-    did = _doctor_for(c, me, p.doctor_id)
-    tx, _ = send_tx(c.functions.updateRecordStatus(record_id, did, p.new_status), authority_account(c),
-                    f"Status menjadi {STATUS[p.new_status]}")
-    return tx
+
 
 
 class TransferIn(BaseModel):
@@ -755,12 +862,7 @@ class TransferIn(BaseModel):
     to: str
 
 
-@app.post("/api/records/{record_id}/transfer")
-def transfer(record_id: int, p: TransferIn):
-    c = contract()
-    actor, to = addr(p.actor), addr(p.to)
-    tx, _ = send_tx(c.functions.transferFrom(actor, to, record_id), actor, f"NFT #{record_id} dipindahkan")
-    return tx
+
 
 
 # ---------------------------------------------------------
@@ -771,25 +873,311 @@ class AccessIn(BaseModel):
     target_id: str
 
 
-def _access(p, grant):
+# ---------------------------------------------------------
+# TRANSAKSI YANG DITANDATANGANI DI METAMASK (prepare -> MetaMask -> confirm)
+# Backend TIDAK menandatangani apa pun di sini. Alurnya:
+#   1) /api/prepare/*  : validasi + simulasi ke kontrak, lalu kembalikan {to, data} untuk MetaMask
+#   2) browser         : eth_sendTransaction -> popup MetaMask -> pemilik akun menandatangani
+#   3) /api/confirm    : baca receipt dari blockchain, susun hasil, simpan profil off-chain
+# ---------------------------------------------------------
+_pending = {}      # keccak(calldata) -> profil pasien yang menunggu transaksinya terkonfirmasi
+_pending_files = {}  # keccak(calldata) -> berkas rekam medis yang menunggu transaksinya terkonfirmasi
+
+FN_LABEL = {"registerPatient": "Pasien terdaftar", "grantAccess": "Akses diberikan",
+            "revokeAccess": "Akses dicabut", "createRecord": "Rekam medis dibuat dan NFT dicetak",
+            "grantFamily": "Keluarga ditunjuk", "requestFamilyAccess": "Permintaan akses keluarga terkirim",
+            "approveFamilyRequest": "Permintaan keluarga disetujui", "rejectFamilyRequest": "Permintaan keluarga ditolak",
+            "revokeFamily": "Akses keluarga dicabut"}
+
+
+def _prepare(c, fn, actor, label, profile=None):
+    try:
+        fn.call({"from": actor})          # simulasi: kontrak menolak -> batal SEBELUM popup MetaMask muncul
+    except ApiError:
+        raise
+    except Exception as e:
+        name, msg = explain(e)
+        raise ApiError(msg, name or "TxFailed")
+    data = fn._encode_transaction_data()
+    if profile is not None:
+        _pending[bytes(Web3.keccak(hexstr=data)).hex()] = profile
+    return {"to": c.address, "from": actor, "data": data, "label": label}
+
+
+@app.post("/api/prepare/patient")
+def prepare_patient(p: PatientIn):
     c = contract()
-    actor = addr(p.actor)
+    actor, wallet = who(p.actor), addr(p.wallet)
+    if not re.fullmatch(r"\d{16}", p.nik):
+        raise ApiError("NIK harus tepat 16 digit angka.", "InvalidInput")
+    for k, v in (("Nama", p.nama), ("Tanggal lahir", p.tglLahir), ("Alamat", p.alamat), ("Golongan darah", p.golDarah)):
+        if not v.strip():
+            raise ApiError(f"{k} wajib diisi.", "InvalidInput")
+    if not re.fullmatch(r"[0-9+]{8,16}", p.noTelepon):
+        raise ApiError("No. telepon harus 8-16 digit.", "InvalidInput")
+    profile = {"nama": p.nama, "tglLahir": p.tglLahir, "alamat": p.alamat, "golDarah": p.golDarah,
+               "noTelepon": p.noTelepon, "nikMasked": p.nik[:4] + "********" + p.nik[-4:]}
+    # PERBAIKAN AUDIT F1: ke kontrak hanya dikirim HASH berkunci; data pribadi mentah tidak pernah masuk calldata.
+    fn = c.functions.registerPatient(wallet, nik_hash(p.nik), profile_hash(profile))
+    return _prepare(c, fn, actor, "Registrasi pasien", profile)
+
+
+@app.post("/api/prepare/entity")
+def prepare_entity(p: EntityIn):
+    c = contract()
+    actor, wallet = who(p.actor), addr(p.wallet)
+    if p.role not in ("doctor", "hospital"):
+        raise ApiError("Peran harus doctor atau hospital.", "InvalidInput")
+    for k, v in (("Nama", p.nama), ("Nomor izin", p.nomorIzin), ("Spesialisasi/alamat", p.detail)):
+        if not v.strip():
+            raise ApiError(f"{k} wajib diisi.", "InvalidInput")
+    if p.role == "doctor" and not p.hospital_id:
+        raise ApiError("Dokter harus memilih RS yang menaungi.", "InvalidHospital")
+    hosp = b32(p.hospital_id) if p.role == "doctor" else ZERO32
+    fn = c.functions.registerEntity(wallet, p.nama, p.nomorIzin, p.detail, 1 if p.role == "doctor" else 2, hosp)
+    return _prepare(c, fn, actor, "Registrasi dokter" if p.role == "doctor" else "Registrasi rumah sakit")
+
+
+def _prepare_access(p, grant):
+    c = contract()
+    actor = who(p.actor)
     me = role_info(c, actor)
     if me["role"] != "patient":
         raise ApiError(ERR["NotPatient"], "NotPatient", 403)
     fn = c.functions.grantAccess if grant else c.functions.revokeAccess
-    tx, _ = send_tx(fn(b32(me["id"]), b32(p.target_id)), actor, "Akses diberikan" if grant else "Akses dicabut")
-    return tx
+    return _prepare(c, fn(b32(me["id"]), b32(p.target_id)), actor, "Beri akses" if grant else "Cabut akses")
 
 
-@app.post("/api/access/grant")
-def grant(p: AccessIn):
-    return _access(p, True)
+@app.post("/api/prepare/grant")
+def prepare_grant(p: AccessIn):
+    return _prepare_access(p, True)
 
 
-@app.post("/api/access/revoke")
-def revoke(p: AccessIn):
-    return _access(p, False)
+@app.post("/api/prepare/revoke")
+def prepare_revoke(p: AccessIn):
+    return _prepare_access(p, False)
+
+
+class ConfirmIn(BaseModel):
+    txHash: str
+
+
+@app.post("/api/confirm")
+def confirm(p: ConfirmIn):
+    c = contract()
+    try:
+        tx = w3.eth.get_transaction(p.txHash)
+        rc = w3.eth.wait_for_transaction_receipt(p.txHash, timeout=20)
+    except Exception:
+        raise ApiError("Transaksi tidak ditemukan di blockchain.", "TxNotFound")
+    if tx["to"] is None or Web3.to_checksum_address(tx["to"]) != c.address:
+        raise ApiError("Transaksi ini bukan untuk kontrak EHR.", "TxNotFound")
+    if rc.status != 1:
+        raise ApiError("Transaksi gagal di blockchain.", "TxFailed")
+
+    sender = Web3.to_checksum_address(tx["from"])
+    raw = bytes(tx["input"])
+    fname = _cache["fn_sel"].get(raw[:4].hex(), "")
+    _, params = c.decode_function_input(tx["input"])
+    first = list(params.values())[0] if params else None
+    blk = w3.eth.get_block(rc.blockNumber)
+    out = {
+        "ok": True, "label": FN_LABEL.get(fname, "Transaksi"), "txHash": hx(Web3.to_bytes(hexstr=p.txHash)),
+        "blockNumber": rc.blockNumber, "blockHash": hx(blk["hash"]), "gasUsed": rc.gasUsed, "from": sender,
+        "to": c.address, "timestamp": ts(blk["timestamp"]),
+        "steps": ["Input diterima", "Validasi kontrak lolos", "Ditandatangani di MetaMask",
+                  f"Blok #{rc.blockNumber} ditambahkan", "Selesai"],
+    }
+    if fname == "registerPatient":
+        pid = hx(c.functions.patientIdOf(first).call())
+        prof = _pending.pop(bytes(Web3.keccak(raw)).hex(), None)
+        if prof:
+            save_profile(pid, prof)
+        _memo.clear()
+        out["patientId"] = pid
+    elif fname == "registerEntity":
+        out["entityId"] = hx(c.functions.entityIdOf(first).call())
+        out["label"] = "Dokter terdaftar" if params.get("_role") == 1 else "Rumah sakit terdaftar"
+    elif fname == "createRecord":
+        rid = c.events.RecordCreated().process_receipt(rc)[0]["args"]["recordId"]
+        out["recordId"] = rid
+        out["dataHash"] = hx(list(params.values())[1])
+        pend = _pending_files.pop(bytes(Web3.keccak(raw)).hex(), None)
+        if pend:
+            out["attachment"] = pend["attachment"]
+    elif fname == "updateRecordStatus":
+        vals = list(params.values())
+        out["label"] = f"Status menjadi {STATUS[vals[1]]}"
+        out["recordId"] = first
+        _memo.clear()
+    elif fname == "transferFrom":
+        vals = list(params.values())
+        out["label"] = f"NFT #{vals[2]} dipindahkan"
+        out["recordId"] = vals[2]
+        _memo.clear()
+    return out
+
+
+class TransferPrepIn(BaseModel):
+    actor: str
+    record_id: int
+    to: str
+
+
+@app.post("/api/prepare/transfer")
+def prepare_transfer(p: TransferPrepIn):
+    c = contract()
+    actor, to = who(p.actor), addr(p.to)
+    return _prepare(c, c.functions.transferFrom(actor, to, p.record_id), actor, f"Transfer NFT #{p.record_id}")
+
+
+def _need_staff(c, actor):
+    me = role_info(c, actor)
+    if me["role"] not in ("doctor", "hospital"):
+        raise ApiError(ERR["NotMedicalStaff"], "NotMedicalStaff", 403)
+    return me
+
+
+@app.post("/api/prepare/record")
+async def prepare_record(
+    actor: str = Form(...), patient_id: str = Form(...),
+    diagnosis: str = Form(...), hasil_lab: str = Form(...), resep_obat: str = Form(...),
+    metadata: str = Form(...), file: UploadFile | None = File(None),
+):
+    """Dokter/RS menandatangani createRecord SENDIRI di MetaMask. Backend hanya mengenkripsi data & menyiapkan transaksi."""
+    c = contract()
+    actor = who(actor)
+    _need_staff(c, actor)
+    for k, v in (("Diagnosis", diagnosis), ("Hasil lab", hasil_lab), ("Resep obat", resep_obat), ("Metadata", metadata)):
+        if not v.strip():
+            raise ApiError(f"{k} wajib diisi.", "InvalidInput")
+    if len(metadata) > 80:
+        raise ApiError("Metadata maksimal 80 karakter (metadata ini publik, jangan isi data sensitif).", "InvalidInput")
+    pid = b32(patient_id)
+
+    payload = {"diagnosis": diagnosis, "hasil_lab": hasil_lab, "resep_obat": resep_obat}
+    att_path, att_bytes = None, None
+    if file is not None and file.filename:
+        pdf = await file.read()
+        if not pdf.startswith(b"%PDF"):
+            raise ApiError("Lampiran harus berupa file PDF.", "InvalidInput")
+        if len(pdf) > MAX_PDF:
+            raise ApiError("Ukuran PDF maksimal 5 MB.", "InvalidInput")
+        sha = hashlib.sha256(pdf).hexdigest()
+        att_path, att_bytes = STORE / f"{sha}.pdf.enc", cipher().encrypt(pdf)
+        payload["lampiran"] = {"nama": Path(file.filename).name, "sha256": sha, "size": len(pdf), "file": att_path.name}
+
+    enc = cipher().encrypt(json.dumps(payload).encode())
+    dh = Web3.keccak(enc)
+    ref = "local://" + hx(dh)[2:] + ".enc"
+    # Simulasi sebagai pemanggil sebenarnya: kontrak menolak (tanpa izin, bukan dokter) -> batal sebelum popup MetaMask
+    prep = _prepare(c, c.functions.createRecord(pid, dh, ref, metadata), actor, "Catat rekam medis")
+    files = [STORE / (hx(dh)[2:] + ".enc")]
+    files[0].write_bytes(enc)
+    if att_path:
+        att_path.write_bytes(att_bytes)
+        files.append(att_path)
+    _pending_files[bytes(Web3.keccak(hexstr=prep["data"])).hex()] = {"files": files, "attachment": payload.get("lampiran")}
+    return {**prep, "dataHash": hx(dh), "attachment": payload.get("lampiran")}
+
+
+class StatusIn(BaseModel):
+    actor: str
+    record_id: int
+    new_status: int
+
+
+@app.post("/api/prepare/status")
+def prepare_status(p: StatusIn):
+    c = contract()
+    actor = who(p.actor)
+    _need_staff(c, actor)
+    if p.new_status not in (1, 2, 3):
+        raise ApiError("Status baru harus DIAGNOSED, TREATED, atau DISCHARGED.", "InvalidInput")
+    return _prepare(c, c.functions.updateRecordStatus(p.record_id, p.new_status), actor, f"Status menjadi {STATUS[p.new_status]}")
+
+
+# ---------------------------------------------------------
+# KELUARGA (hanya baca). Semua ditandatangani pasien di MetaMask, kecuali permintaan (oleh calon keluarga).
+# ---------------------------------------------------------
+class FamilyGrantIn(BaseModel):
+    actor: str
+    wallet: str
+    relasi: str
+
+
+class FamilyRequestIn(BaseModel):
+    actor: str
+    patient_wallet: str
+    relasi: str
+
+
+class FamilyWalletIn(BaseModel):
+    actor: str
+    wallet: str
+
+
+@app.post("/api/prepare/family/grant")
+def prepare_family_grant(p: FamilyGrantIn):
+    c = contract()
+    actor, wallet = who(p.actor), addr(p.wallet)
+    return _prepare(c, c.functions.grantFamily(wallet, p.relasi.strip()), actor, "Tunjuk keluarga")
+
+
+@app.post("/api/prepare/family/request")
+def prepare_family_request(p: FamilyRequestIn):
+    c = contract()
+    actor, pw = who(p.actor), addr(p.patient_wallet)
+    pid = c.functions.patientIdOf(pw).call()
+    if pid == ZERO32:
+        raise ApiError(ERR["PatientNotFound"], "PatientNotFound", 404)
+    return _prepare(c, c.functions.requestFamilyAccess(pid, p.relasi.strip()), actor, "Minta akses keluarga")
+
+
+def _family_wallet_tx(p, fname, label):
+    c = contract()
+    actor, wallet = who(p.actor), addr(p.wallet)
+    return _prepare(c, getattr(c.functions, fname)(wallet), actor, label)
+
+
+@app.post("/api/prepare/family/approve")
+def prepare_family_approve(p: FamilyWalletIn):
+    return _family_wallet_tx(p, "approveFamilyRequest", "Setujui permintaan keluarga")
+
+
+@app.post("/api/prepare/family/reject")
+def prepare_family_reject(p: FamilyWalletIn):
+    return _family_wallet_tx(p, "rejectFamilyRequest", "Tolak permintaan keluarga")
+
+
+@app.post("/api/prepare/family/revoke")
+def prepare_family_revoke(p: FamilyWalletIn):
+    return _family_wallet_tx(p, "revokeFamily", "Cabut akses keluarga")
+
+
+@app.get("/api/family")
+def family(actor: str = Query(...)):
+    """Pasien: daftar tautan keluarga (aktif & menunggu). Lainnya: tautan yang menunjuk wallet ini."""
+    c = contract()
+    actor = who(actor)
+    me = role_info(c, actor)
+    links = []
+    if me["role"] == "patient":
+        pid = b32(me["id"])
+        for a in w3.eth.accounts:
+            if a == actor:
+                continue
+            l = c.functions.getFamilyLink(pid, a).call({"from": actor})
+            if l[0] or l[1]:
+                links.append({"wallet": a, "relasi": l[2], "active": l[0], "pending": l[1], "updatedAt": ts(l[3])})
+    else:
+        for a, pid in all_patients(c):
+            l = c.functions.getFamilyLink(pid, actor).call({"from": actor})
+            if l[0] or l[1]:
+                links.append({"patientId": hx(pid), "patientWallet": a,
+                              "patientName": (load_profile(hx(pid)) or {}).get("nama"),
+                              "relasi": l[2], "active": l[0], "pending": l[1], "updatedAt": ts(l[3])})
+    return {"role": me["role"], "links": links}
 
 
 # ---------------------------------------------------------

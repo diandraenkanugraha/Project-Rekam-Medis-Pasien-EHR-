@@ -5,7 +5,7 @@ import { useApp } from '../state'
 import { shortHash } from '../lib/format'
 import { CopyBtn } from './ui'
 
-const STEPS = ['Input', 'Validasi kontrak', 'Authority menandatangani', 'Blok ditambahkan', 'NFT / selesai']
+const STEPS = ['Input', 'Validasi kontrak', 'Ditandatangani di MetaMask', 'Blok ditambahkan', 'NFT / selesai']
 
 export default function TxToast() {
   const { toast, setToast } = useApp()
@@ -56,10 +56,14 @@ export default function TxToast() {
                 )}
                 {toast.state === 'success' && (
                   <div className="mt-2 space-y-1 text-xs text-ink-700">
-                    <div className="flex items-center justify-between rounded-xl bg-white/70 px-2.5 py-1.5">
-                      <span className="hash">{shortHash(toast.txHash)}</span><CopyBtn text={toast.txHash} />
-                    </div>
-                    <p>Blok <b>#{toast.blockNumber}</b> · gas {toast.gasUsed?.toLocaleString('id-ID')}</p>
+                    {toast.txHash ? (
+                      <>
+                        <div className="flex items-center justify-between rounded-xl bg-white/70 px-2.5 py-1.5">
+                          <span className="hash">{shortHash(toast.txHash)}</span><CopyBtn text={toast.txHash} />
+                        </div>
+                        <p>Blok <b>#{toast.blockNumber}</b> · gas {toast.gasUsed?.toLocaleString('id-ID')}</p>
+                      </>
+                    ) : <p>{toast.note || 'Selesai.'}</p>}
                   </div>
                 )}
                 {toast.state === 'error' && <p className="mt-2 text-xs leading-relaxed text-rose-600">{toast.message}</p>}
