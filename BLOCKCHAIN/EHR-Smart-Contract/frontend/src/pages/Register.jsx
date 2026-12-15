@@ -2,7 +2,7 @@ import { motion } from 'framer-motion'
 import { Building2, Lock, Stethoscope, UserPlus } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { CopyBtn, Card, Field, PageHead, Tabs, inputCls } from '../components/ui'
+import { CopyBtn, Card, Field, PageHead, Tabs, WalletPicker, freeWallets, inputCls } from '../components/ui'
 import { api } from '../lib/api'
 import { short } from '../lib/format'
 import { useApp } from '../state'
@@ -12,7 +12,7 @@ const EMPTY_E = { wallet: '', role: 'doctor', nama: '', nomorIzin: '', detail: '
 
 function validateP(f) {
   const e = {}
-  if (!f.wallet) e.wallet = 'Pilih wallet pasien.'
+  if (!/^0x[a-fA-F0-9]{40}$/.test(f.wallet)) e.wallet = 'Masukkan alamat wallet 0x yang valid (42 karakter).'
   if (f.nama.trim().length < 3) e.nama = 'Nama minimal 3 karakter.'
   if (!/^\d{16}$/.test(f.nik)) e.nik = 'NIK harus tepat 16 digit angka.'
   if (!f.tglLahir) e.tglLahir = 'Tanggal lahir wajib diisi.'
@@ -24,7 +24,7 @@ function validateP(f) {
 }
 function validateE(f) {
   const e = {}
-  if (!f.wallet) e.wallet = 'Pilih wallet.'
+  if (!/^0x[a-fA-F0-9]{40}$/.test(f.wallet)) e.wallet = 'Masukkan alamat wallet 0x yang valid (42 karakter).'
   if (f.nama.trim().length < 3) e.nama = 'Nama minimal 3 karakter.'
   if (f.nomorIzin.trim().length < 4) e.nomorIzin = 'Nomor izin (STR/SIP) minimal 4 karakter.'
   if (f.role === 'doctor' && !f.hospital_id) e.hospital_id = 'Pilih RS yang menaungi dokter ini.'
@@ -32,20 +32,9 @@ function validateE(f) {
   return e
 }
 
-function WalletSelect({ value, onChange, accounts, error }) {
-  const free = accounts.map((a, i) => ({ ...a, i })).filter(a => a.role === 'none')
-  return (
-    <Field label="Wallet" error={error} hint={free.length ? 'Hanya akun yang belum punya peran (satu wallet satu peran).' : 'Tidak ada akun kosong tersisa.'}>
-      <select className={inputCls} value={value} onChange={e => onChange(e.target.value)}>
-        <option value="">Pilih wallet…</option>
-        {free.map(a => <option key={a.address} value={a.address}>Akun #{a.i} · {short(a.address, 8, 6)}</option>)}
-      </select>
-    </Field>
-  )
-}
-
 export default function Register() {
-  const { me, accounts, runTx } = useApp()
+  const { me, accounts, selectable, runTx } = useApp()
+  const free = useMemo(() => freeWallets(accounts, selectable), [accounts, selectable])
   const [tab, setTab] = useState('patient')
   const [p, setP] = useState(EMPTY_P)
   const [en, setEn] = useState(EMPTY_E)
@@ -97,7 +86,7 @@ export default function Register() {
         <form onSubmit={submit} noValidate className="mt-6 space-y-5">
           {tab === 'patient' ? (
             <div className="grid gap-5 sm:grid-cols-2">
-              <div className="sm:col-span-2"><WalletSelect value={p.wallet} onChange={(v) => setP(s => ({ ...s, wallet: v }))} accounts={accounts} error={show('wallet')} /></div>
+              <div className="sm:col-span-2"><WalletPicker value={p.wallet} onChange={(v) => setP(s => ({ ...s, wallet: v }))} options={free} error={show('wallet')} hint="Pilih akun yang belum punya peran atau tempel alamat wallet 0x…" /></div>
               <Field label="Nama lengkap" error={show('nama')}><input className={inputCls} value={p.nama} onChange={upP('nama')} placeholder="Siti Aminah" /></Field>
               <Field label="NIK" error={show('nik')} hint="16 digit. NIK tidak disimpan terbaca, hanya hash-nya."><input className={`${inputCls} hash !text-sm`} inputMode="numeric" maxLength={16} value={p.nik} onChange={e => setP(s => ({ ...s, nik: e.target.value.replace(/\D/g, '') }))} placeholder="3209012345670001" /></Field>
               <Field label="Tanggal lahir" error={show('tglLahir')}><input type="date" className={inputCls} value={p.tglLahir} onChange={upP('tglLahir')} /></Field>
@@ -111,7 +100,7 @@ export default function Register() {
             </div>
           ) : (
             <div className="grid gap-5 sm:grid-cols-2">
-              <div className="sm:col-span-2"><WalletSelect value={en.wallet} onChange={(v) => setEn(s => ({ ...s, wallet: v }))} accounts={accounts} error={show('wallet')} /></div>
+              <div className="sm:col-span-2"><WalletPicker value={en.wallet} onChange={(v) => setEn(s => ({ ...s, wallet: v }))} options={free} error={show('wallet')} hint="Pilih akun yang belum punya peran atau tempel alamat wallet 0x…" /></div>
               <div className="sm:col-span-2">
                 <span className="label mb-1.5 block">Jenis</span>
                 <div className="grid grid-cols-2 gap-3">

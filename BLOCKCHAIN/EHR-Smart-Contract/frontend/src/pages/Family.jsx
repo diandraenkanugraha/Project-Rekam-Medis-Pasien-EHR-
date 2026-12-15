@@ -3,7 +3,7 @@ import { Check, Heart, Lock, ShieldCheck, UserMinus, X } from 'lucide-react'
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Avatar } from '../components/AccountSwitcher'
-import { Card, Empty, Field, PageHead, Skeleton, inputCls } from '../components/ui'
+import { Card, Empty, Field, PageHead, Skeleton, WalletPicker, freeWallets, inputCls } from '../components/ui'
 import { api } from '../lib/api'
 import { fmtTime, short } from '../lib/format'
 import { usePoll } from '../lib/usePoll'
@@ -15,13 +15,13 @@ const Pill = ({ on, children }) => (
 
 // ---------- Pasien: menunjuk, menyetujui, dan mencabut keluarga ----------
 function PatientFamily({ links, reload }) {
-  const { actor, accounts, runTx } = useApp()
+  const { actor, accounts, selectable, runTx } = useApp()
   const [wallet, setWallet] = useState('')
   const [relasi, setRelasi] = useState('')
   const [tried, setTried] = useState(false)
   const [busy, setBusy] = useState(null)
-  const free = accounts.map((a, i) => ({ ...a, i })).filter(a => a.role === 'none')
-  const err = { wallet: !wallet && 'Pilih wallet keluarga.', relasi: (relasi.trim().length < 2 || relasi.length > 40) && 'Isi hubungan (2-40 karakter), mis. Ibu.' }
+  const free = freeWallets(accounts, selectable)
+  const err = { wallet: !/^0x[a-fA-F0-9]{40}$/.test(wallet) && 'Masukkan alamat wallet 0x yang valid.', relasi: (relasi.trim().length < 2 || relasi.length > 40) && 'Isi hubungan (2-40 karakter), mis. Ibu.' }
   const pending = links.filter(l => l.pending)
   const active = links.filter(l => l.active)
   const nameOf = (w) => { const i = accounts.findIndex(a => a.address === w); return i >= 0 ? `Akun #${i} · ${short(w, 8, 6)}` : short(w, 8, 6) }
@@ -44,12 +44,7 @@ function PatientFamily({ links, reload }) {
       <Card className="p-6">
         <p className="mb-4 text-sm font-extrabold text-ink-900">Tunjuk keluarga atau orang kepercayaan</p>
         <form onSubmit={grant} noValidate className="grid gap-4 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
-          <Field label="Wallet" error={tried ? err.wallet : undefined} hint={free.length ? 'Hanya akun tanpa peran lain.' : 'Tidak ada akun kosong.'}>
-            <select className={inputCls} value={wallet} onChange={e => setWallet(e.target.value)}>
-              <option value="">Pilih wallet…</option>
-              {free.map(a => <option key={a.address} value={a.address}>Akun #{a.i} · {short(a.address, 8, 6)}</option>)}
-            </select>
-          </Field>
+          <WalletPicker value={wallet} onChange={setWallet} options={free} error={tried ? err.wallet : undefined} hint="Pilih akun tanpa peran lain atau tempel alamat 0x…" />
           <Field label={`Hubungan (${relasi.length}/40)`} error={tried ? err.relasi : undefined} hint="Terlihat di blockchain, jangan isi data sensitif.">
             <input className={inputCls} value={relasi} maxLength={40} onChange={e => setRelasi(e.target.value)} placeholder="Ibu" />
           </Field>

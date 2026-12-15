@@ -119,3 +119,31 @@ export function InfoRow({ label, children }) {
     </div>
   )
 }
+
+export function freeWallets(accounts = [], selectable = []) {
+  const map = new Map()
+  accounts.forEach((a, i) => map.set(a.address.toLowerCase(), { ...a, label: `Akun #${i} · ${short(a.address, 8, 6)}` }))
+  selectable.forEach((a) => {
+    const k = a.address.toLowerCase()
+    if (!map.has(k)) map.set(k, { ...a, label: `${a.name || 'MetaMask'} · ${short(a.address, 8, 6)}` })
+  })
+  return [...map.values()].filter(a => a.role === 'none')
+}
+
+export function WalletPicker({ label = 'Wallet', value, onChange, options = [], error, hint }) {
+  return (
+    <Field label={label} error={error} hint={hint}>
+      <div className="space-y-2">
+        {options.length > 0 && (
+          <select className={inputCls} value={options.some(o => o.address.toLowerCase() === value.toLowerCase()) ? options.find(o => o.address.toLowerCase() === value.toLowerCase()).address : ''}
+            onChange={e => e.target.value && onChange(e.target.value)}>
+            <option value="">Pilih dari akun terhubung…</option>
+            {options.map(a => <option key={a.address} value={a.address}>{a.label}</option>)}
+          </select>
+        )}
+        <input className={inputCls} value={value} onChange={e => onChange(e.target.value.trim())}
+          placeholder={options.length ? 'Atau tempel alamat 0x…' : 'Tempel alamat wallet 0x…'} />
+      </div>
+    </Field>
+  )
+}
