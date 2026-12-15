@@ -727,22 +727,22 @@ def network():
 @memo
 def recent_txs(c, limit):
     """Transaksi ke kontrak dari log event (aman dan cepat di Hardhat maupun Sepolia)."""
-    seen, hashes = set(), []
+    seen, items = set(), []
     for ev in reversed(_sync_events(c)):
         txh = ev["txHash"]
         if txh not in seen:
             seen.add(txh)
-            hashes.append((txh, ev["blockNumber"]))
-            if len(hashes) >= limit:
+            items.append((txh, ev["blockNumber"], ev["event"]))
+            if len(items) >= limit:
                 break
     out, blk_ts = [], {}
-    for txh, bn in hashes:
+    for txh, bn, ev_name in items:
         tx = w3.eth.get_transaction(txh)
         rc = w3.eth.get_transaction_receipt(txh)
         if bn not in blk_ts:
             blk_ts[bn] = ts(w3.eth.get_block(bn)["timestamp"])
         inp = bytes(tx["input"]).hex()
-        method = "deploy" if tx["to"] is None else _cache["fn_sel"].get(inp[:8], "unknown")
+        method = "deploy" if tx["to"] is None else _cache["fn_sel"].get(inp[:8], EV_TO_FN.get(ev_name, ev_name))
         sender = Web3.to_checksum_address(tx["from"])
         out.append({
             "hash": txh, "block": bn, "method": method, "ok": rc.status == 1,
@@ -991,6 +991,42 @@ FN_LABEL = {"registerPatient": "Pasien terdaftar", "grantAccess": "Akses diberik
             "approveFamilyRequest": "Permintaan keluarga disetujui", "rejectFamilyRequest": "Permintaan keluarga ditolak",
             "revokeFamily": "Akses keluarga dicabut"}
 
+EV_TO_FN = {
+    "PatientRegistered": "registerPatient",
+    "EntityRegistered": "registerEntity",
+    "RecordCreated": "createRecord",
+    "RecordStatusUpdated": "updateRecordStatus",
+    "AccessGranted": "grantAccess",
+    "AccessRevoked": "revokeAccess",
+    "FamilyGranted": "grantFamily",
+    "FamilyRequested": "requestFamilyAccess",
+    "FamilyRequestRejected": "rejectFamilyRequest",
+    "FamilyRevoked": "revokeFamily",
+    "Transfer": "transferFrom",
+}
+
+
+def _receipt_event(c, rc):
+    """Ambil event utama kontrak EHR dari receipt (mendukung transaksi langsung maupun EIP-7702 Smart Account)."""
+    ev_map = _cache["ev_topics"]
+    picked = None
+    for lg in rc.get("logs", []):
+        if Web3.to_checksum_address(lg["address"]) != c.address:
+            continue
+        t0 = hx(lg["topics"][0]).lower() if lg.get("topics") else ""
+        name = ev_map.get(t0)
+        if not name:
+            continue
+        try:
+            decoded = getattr(c.events, name)().process_log(lg)
+            item = {"event": name, "args": dict(decoded["args"])}
+            if name != "Transfer":
+                return item
+            picked = picked or item
+        except Exception:
+            pass
+    return picked
+
 
 def _prepare(c, fn, actor, label, profile=None):
     try:
@@ -1021,6 +1057,7 @@ def prepare_patient(p: PatientIn):
                "noTelepon": p.noTelepon, "nikMasked": p.nik[:4] + "********" + p.nik[-4:]}
     # PERBAIKAN AUDIT F1: ke kontrak hanya dikirim HASH berkunci; data pribadi mentah tidak pernah masuk calldata.
     fn = c.functions.registerPatient(wallet, nik_hash(p.nik), profile_hash(profile))
+    _pending[("patient", wallet.lower())] = profile
     return _prepare(c, fn, actor, "Registrasi pasien", profile)
 
 
@@ -1069,19 +1106,24 @@ def confirm(p: ConfirmIn):
     c = contract()
     try:
         tx = w3.eth.get_transaction(p.txHash)
-        rc = w3.eth.wait_for_transaction_receipt(p.txHash, timeout=20)
+        rc = w3.eth.wait_for_transaction_receipt(p.txHash, timeout=30)
     except Exception:
         raise ApiError("Transaksi tidak ditemukan di blockchain.", "TxNotFound")
-    if tx["to"] is None or Web3.to_checksum_address(tx["to"]) != c.address:
+    is_direct = tx["to"] is not None and Web3.to_checksum_address(tx["to"]) == c.address
+    ev = _receipt_event(c, rc)
+    if not is_direct and ev is None:
         raise ApiError("Transaksi ini bukan untuk kontrak EHR.", "TxNotFound")
     if rc.status != 1:
         raise ApiError("Transaksi gagal di blockchain.", "TxFailed")
 
     sender = Web3.to_checksum_address(tx["from"])
     raw = bytes(tx["input"])
-    fname = _cache["fn_sel"].get(raw[:4].hex(), "")
-    _, params = c.decode_function_input(tx["input"])
-    first = list(params.values())[0] if params else None
+    if is_direct:
+        fname = _cache["fn_sel"].get(raw[:4].hex(), "")
+        _, params = c.decode_function_input(tx["input"])
+    else:
+        fname = EV_TO_FN.get(ev["event"], "")
+        params = dict(ev["args"])
     blk = w3.eth.get_block(rc.blockNumber)
     out = {
         "ok": True, "label": FN_LABEL.get(fname, "Transaksi"), "txHash": hx(Web3.to_bytes(hexstr=p.txHash)),
@@ -1091,31 +1133,40 @@ def confirm(p: ConfirmIn):
                   f"Blok #{rc.blockNumber} ditambahkan", "Selesai"],
     }
     if fname == "registerPatient":
-        pid = hx(c.functions.patientIdOf(first).call())
+        w = params.get("_wallet") or params.get("wallet")
+        pid = hx(ev["args"]["patientId"]) if ev and "patientId" in ev["args"] else hx(c.functions.patientIdOf(w).call())
         prof = _pending.pop(bytes(Web3.keccak(raw)).hex(), None)
+        if w:
+            prof = _pending.pop(("patient", str(w).lower()), None) or prof
         if prof:
             save_profile(pid, prof)
         _memo.clear()
         out["patientId"] = pid
     elif fname == "registerEntity":
-        out["entityId"] = hx(c.functions.entityIdOf(first).call())
-        out["label"] = "Dokter terdaftar" if params.get("_role") == 1 else "Rumah sakit terdaftar"
+        w = params.get("_wallet") or params.get("wallet")
+        eid = hx(ev["args"]["entityId"]) if ev and "entityId" in ev["args"] else hx(c.functions.entityIdOf(w).call())
+        role_val = params.get("_role") if "_role" in params else params.get("role", 0)
+        out["entityId"] = eid
+        out["label"] = "Dokter terdaftar" if int(role_val) == 1 else "Rumah sakit terdaftar"
     elif fname == "createRecord":
-        rid = c.events.RecordCreated().process_receipt(rc)[0]["args"]["recordId"]
+        rid = ev["args"]["recordId"] if ev and "recordId" in ev["args"] else c.events.RecordCreated().process_receipt(rc)[0]["args"]["recordId"]
+        dhash = hx(params["_dataHash"]) if "_dataHash" in params else hx(c.functions.getRecord(rid).call({"from": sender})[4])
         out["recordId"] = rid
-        out["dataHash"] = hx(list(params.values())[1])
+        out["dataHash"] = dhash
         pend = _pending_files.pop(bytes(Web3.keccak(raw)).hex(), None)
+        pend = _pending_files.pop(("record", dhash.lower()), None) or pend
         if pend:
             out["attachment"] = pend["attachment"]
     elif fname == "updateRecordStatus":
-        vals = list(params.values())
-        out["label"] = f"Status menjadi {STATUS[vals[1]]}"
-        out["recordId"] = first
+        rid = params.get("_recordId") if "_recordId" in params else params.get("recordId")
+        st = params.get("_newStatus") if "_newStatus" in params else params.get("newStatus")
+        out["label"] = f"Status menjadi {STATUS[int(st)]}"
+        out["recordId"] = rid
         _memo.clear()
     elif fname == "transferFrom":
-        vals = list(params.values())
-        out["label"] = f"NFT #{vals[2]} dipindahkan"
-        out["recordId"] = vals[2]
+        tid = params.get("tokenId") or params.get("_tokenId")
+        out["label"] = f"NFT #{tid} dipindahkan"
+        out["recordId"] = tid
         _memo.clear()
     return out
 
@@ -1179,7 +1230,9 @@ async def prepare_record(
     if att_path:
         att_path.write_bytes(att_bytes)
         files.append(att_path)
-    _pending_files[bytes(Web3.keccak(hexstr=prep["data"])).hex()] = {"files": files, "attachment": payload.get("lampiran")}
+    pending_info = {"files": files, "attachment": payload.get("lampiran")}
+    _pending_files[bytes(Web3.keccak(hexstr=prep["data"])).hex()] = pending_info
+    _pending_files[("record", hx(dh).lower())] = pending_info
     return {**prep, "dataHash": hx(dh), "attachment": payload.get("lampiran")}
 
 

@@ -57,7 +57,7 @@ export function refocus() {
 }
 
 // Tunggu transaksi masuk blok (Hardhat automine biasanya langsung).
-export async function waitReceipt(hash, timeoutMs = 60000) {
+export async function waitReceipt(hash, timeoutMs = 90000) {
   const t0 = Date.now()
   while (Date.now() - t0 < timeoutMs) {
     const r = await req('eth_getTransactionReceipt', [hash])
