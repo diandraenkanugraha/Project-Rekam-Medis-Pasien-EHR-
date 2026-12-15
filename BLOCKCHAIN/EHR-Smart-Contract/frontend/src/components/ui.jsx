@@ -1,7 +1,7 @@
 import { Component, useEffect, useRef, useState } from 'react'
 import { animate, motion } from 'framer-motion'
 import { Check, Copy } from 'lucide-react'
-import { STATUS_LABEL, STATUS_SOFT, copyText } from '../lib/format'
+import { STATUS_LABEL, STATUS_SOFT, copyText, short } from '../lib/format'
 
 export function Card({ className = '', children, delay = 0, ...rest }) {
   return (
