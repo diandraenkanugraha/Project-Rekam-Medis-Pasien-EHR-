@@ -113,7 +113,7 @@ export default function Layout() {
             <span className="flex-1" />
             <span className="inline-flex items-center gap-2 rounded-full bg-white/70 px-3 py-1.5 text-xs font-bold text-ink-700">
               <span className={`h-2 w-2 rounded-full ${health ? 'animate-pulse bg-emerald-500' : 'bg-rose-500'}`} />
-              {health ? `Hardhat online · #${health.blockNumber}` : 'Offline'}
+              {health ? `${health.chainId === 11155111 ? 'Sepolia' : 'Hardhat'} online · #${health.blockNumber}` : 'Offline'}
             </span>
             <AccountSwitcher />
           </div>

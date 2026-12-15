@@ -107,7 +107,7 @@ export function AppProvider({ children }) {
 
   const switchNetwork = async () => {
     setWalletBusy(true); setWalletError('')
-    try { await wallet.switchToHardhat(); setChainId(await wallet.getChainId()) }
+    try { await wallet.switchToChain(expectedChain); setChainId(await wallet.getChainId()) }
     catch (e) { setWalletError(wallet.friendlyError(e)) }
     finally { setWalletBusy(false) }
   }
@@ -127,15 +127,15 @@ export function AppProvider({ children }) {
 
   const expectedChain = health?.chainId ?? 31337
   const chainOk = chainId != null && parseInt(chainId, 16) === expectedChain
-  // Akun Hardhat milik backend yang juga sudah diizinkan di MetaMask = pilihan di dropdown.
-  const selectable = accounts.filter(a => permitted.includes(a.address.toLowerCase()))
+  // Semua akun yang diizinkan di MetaMask dapat dipilih (termasuk wallet baru di Sepolia yang belum terdaftar).
+  const byAddr = new Map(accounts.map(a => [a.address.toLowerCase(), a]))
+  const selectable = permitted.map(p => byAddr.get(p) || { address: p, role: 'none', name: `Wallet ${p.slice(0, 6)}`, id: null, balance: 0, nfts: 0 })
   const matched = selectable.find(a => a.address.toLowerCase() === chosen) || selectable[0] || null
 
   let walletState = 'ready'
   if (!wallet.hasMetaMask()) walletState = 'nometamask'
   else if (!permitted.length) walletState = 'disconnected'
   else if (!chainOk) walletState = 'wrongchain'
-  else if (accounts.length && !selectable.length) walletState = 'unknown'
   else if (!matched) walletState = 'disconnected'
   else if (authed === null) walletState = 'checking'
   else if (!isAuthed(matched.address)) walletState = 'login'

@@ -6,6 +6,16 @@ export const HARDHAT = {
   nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
 }
 
+export const SEPOLIA = {
+  chainId: '0xaa36a7', // 11155111
+  chainName: 'Sepolia',
+  rpcUrls: ['https://ethereum-sepolia-rpc.publicnode.com'],
+  nativeCurrency: { name: 'SepoliaETH', symbol: 'ETH', decimals: 18 },
+  blockExplorerUrls: ['https://sepolia.etherscan.io'],
+}
+
+export const CHAINS = { 31337: HARDHAT, 11155111: SEPOLIA }
+
 // Bila ada beberapa dompet terpasang, pilih yang MetaMask.
 export function provider() {
   const e = typeof window !== 'undefined' ? window.ethereum : null
@@ -57,14 +67,18 @@ export async function waitReceipt(hash, timeoutMs = 60000) {
   throw new Error('Transaksi belum masuk blok. Cek MetaMask dan node Hardhat.')
 }
 
-export async function switchToHardhat() {
+export async function switchToChain(targetChainId = 31337) {
+  const cfg = CHAINS[targetChainId] || { chainId: '0x' + Number(targetChainId).toString(16) }
   try {
-    await req('wallet_switchEthereumChain', [{ chainId: HARDHAT.chainId }])
+    await req('wallet_switchEthereumChain', [{ chainId: cfg.chainId }])
   } catch (e) {
-    if (e?.code === 4902 || e?.data?.originalError?.code === 4902) await req('wallet_addEthereumChain', [HARDHAT])
-    else throw e
+    if ((e?.code === 4902 || e?.data?.originalError?.code === 4902) && cfg.rpcUrls) {
+      await req('wallet_addEthereumChain', [cfg])
+    } else throw e
   }
 }
+
+export const switchToHardhat = () => switchToChain(31337)
 
 // Membuka pemilih akun MetaMask (ganti akun).
 export const pickAccount = () => req('wallet_requestPermissions', [{ eth_accounts: {} }])

@@ -1,0 +1,11 @@
+node_modules/
+frontend/node_modules/
+frontend/dist/
+.venv/
+offchain_store/
+.env
+.env.*
+artifacts/
+cache/
+.git/
+__pycache__/

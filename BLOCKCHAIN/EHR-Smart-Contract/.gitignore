@@ -24,6 +24,7 @@ __pycache__/
 # secrets & environment
 .env
 .env.*
+!.env.example
 *.key
 *.log
 hh.tmp.config.js

@@ -29,21 +29,25 @@ from eth_account import Account
 from eth_account.messages import encode_defunct
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from web3 import Web3
 
 # ---------------------------------------------------------
-# KONFIGURASI
+# KONFIGURASI (mendukung Hardhat lokal maupun Sepolia via env)
 # ---------------------------------------------------------
-RPC_URL = "http://127.0.0.1:8545"
+RPC_URL = os.environ.get("SEPOLIA_RPC_URL") or os.environ.get("RPC_URL") or "http://127.0.0.1:8545"
+ENV_CONTRACT_ADDRESS = os.environ.get("CONTRACT_ADDRESS", "").strip()
+ENV_DEPLOY_BLOCK = int(os.environ.get("DEPLOY_BLOCK", "0") or "0")
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 DEPLOYMENT_PATH = PROJECT_DIR / "deployment.json"
 ARTIFACT_PATH = PROJECT_DIR / "artifacts" / "contracts" / "EHR.sol" / "EHR.json"
-STORE = PROJECT_DIR / "offchain_store"
+BACKEND_ABI_PATH = PROJECT_DIR / "backend" / "EHR_abi.json"
+STORE = Path(os.environ.get("EHR_STORE_DIR", str(PROJECT_DIR / "offchain_store")))
 PROFILES = STORE / "profiles"
-STORE.mkdir(exist_ok=True)
-PROFILES.mkdir(exist_ok=True)
+STORE.mkdir(parents=True, exist_ok=True)
+PROFILES.mkdir(parents=True, exist_ok=True)
 
 STATUS = ["ADDED", "DIAGNOSED", "TREATED", "DISCHARGED"]
 ZERO32 = b"\x00" * 32
@@ -178,7 +182,10 @@ def b32(s):
     return v
 
 
-_cache = {"sig": None, "contract": None, "selectors": {}, "fn_sel": {}}
+_cache = {
+    "sig": None, "contract": None, "selectors": {}, "fn_sel": {},
+    "ev_topics": {}, "deploy_block": 0, "log_cursor": -1, "events": [],
+}
 
 
 def _canon(i):
@@ -190,35 +197,44 @@ def _canon(i):
 
 
 def contract():
-    """Muat kontrak dari deployment.json + artifact. Otomatis ikut berubah bila deploy ulang."""
+    """Muat kontrak dari env (CONTRACT_ADDRESS) atau deployment.json + ABI (artifacts/ atau backend/EHR_abi.json)."""
     if not w3.is_connected():
-        raise ApiError("Tidak dapat terhubung ke Hardhat Network. Pastikan Hardhat Node sedang berjalan.",
+        raise ApiError("Tidak dapat terhubung ke node blockchain (RPC). Periksa RPC_URL atau Hardhat Node.",
                        "NoRpc", 503)
-    if not DEPLOYMENT_PATH.exists():
-        raise ApiError("File deployment.json tidak ditemukan. Silakan deploy smart contract terlebih dahulu.",
+    dep = json.loads(DEPLOYMENT_PATH.read_text()) if DEPLOYMENT_PATH.exists() else {}
+    raw_addr = ENV_CONTRACT_ADDRESS or dep.get("address", "")
+    if not raw_addr:
+        raise ApiError("Alamat kontrak belum dikonfigurasi (deployment.json atau CONTRACT_ADDRESS tidak ada).",
                        "NoDeployment", 503)
-    if not ARTIFACT_PATH.exists():
-        raise ApiError("Artifact smart contract tidak ditemukan. Silakan compile smart contract terlebih dahulu.",
+    abi_path = ARTIFACT_PATH if ARTIFACT_PATH.exists() else BACKEND_ABI_PATH
+    if not abi_path.exists():
+        raise ApiError("ABI smart contract tidak ditemukan. Jalankan compile atau sertakan backend/EHR_abi.json.",
                        "NoArtifact", 503)
-    address = Web3.to_checksum_address(json.loads(DEPLOYMENT_PATH.read_text())["address"])
-    sig = (address, ARTIFACT_PATH.stat().st_mtime)
+    address = Web3.to_checksum_address(raw_addr)
+    deploy_block = ENV_DEPLOY_BLOCK or int(dep.get("deployBlock") or 0)
+    sig = (address, abi_path.stat().st_mtime, deploy_block)
     if _cache["sig"] != sig:
-        abi = json.loads(ARTIFACT_PATH.read_text())["abi"]
-        sel = {}
+        abi = json.loads(abi_path.read_text())["abi"]
+        sel, fsel, ev_topics = {}, {}, {}
         for it in abi:
             if it.get("type") == "error":
                 s = it["name"] + "(" + ",".join(i["type"] for i in it["inputs"]) + ")"
                 sel[Web3.keccak(text=s)[:4].hex().removeprefix("0x")] = it["name"]
-        fsel = {}
-        for it in abi:
-            if it.get("type") == "function":
+            elif it.get("type") == "function":
                 sg = it["name"] + "(" + ",".join(_canon(x) for x in it["inputs"]) + ")"
                 fsel[Web3.keccak(text=sg)[:4].hex().removeprefix("0x")] = it["name"]
-        _cache.update(sig=sig, contract=w3.eth.contract(address=address, abi=abi), selectors=sel, fn_sel=fsel)
+            elif it.get("type") == "event" and not it.get("anonymous"):
+                sg = it["name"] + "(" + ",".join(_canon(x) for x in it["inputs"]) + ")"
+                ev_topics[hx(Web3.keccak(text=sg)).lower()] = it["name"]
+        _cache.update(
+            sig=sig, contract=w3.eth.contract(address=address, abi=abi),
+            selectors=sel, fn_sel=fsel, ev_topics=ev_topics,
+            deploy_block=deploy_block, log_cursor=deploy_block - 1, events=[],
+        )
     c = _cache["contract"]
     if w3.eth.get_code(c.address) in (b"", b"\x00"):
-        raise ApiError("Tidak ada kontrak di alamat pada deployment.json. Hardhat Node kemungkinan di-restart. "
-                       "Jalankan deploy ulang.", "NoContract", 503)
+        raise ApiError("Tidak ada kontrak di alamat yang dikonfigurasi. Pastikan kontrak sudah di-deploy.",
+                       "NoContract", 503)
     return c
 
 
@@ -263,14 +279,11 @@ def profile_hash(profile):
 
 
 def addr(a):
-    """Validasi: alamat harus salah satu akun Hardhat (akun yang bisa menandatangani)."""
+    """Validasi format alamat EVM (mendukung Hardhat lokal maupun wallet MetaMask di Sepolia)."""
     try:
-        x = Web3.to_checksum_address(a)
+        return Web3.to_checksum_address(a)
     except Exception:
         raise ApiError("Alamat wallet tidak valid.", "InvalidAddress")
-    if x not in w3.eth.accounts:
-        raise ApiError("Wallet ini bukan akun bawaan Hardhat, jadi belum bisa dipakai di demo ini.", "UnknownAccount")
-    return x
 
 
 def who(a):
@@ -383,10 +396,74 @@ def family_patients(c, a):
     return out
 
 
+def _local_accounts():
+    try:
+        return [Web3.to_checksum_address(a) for a in w3.eth.accounts]
+    except Exception:
+        return []
+
+
+def _sync_events(c):
+    """Ambil log event kontrak secara inkremental (aman untuk batas range RPC gratis Sepolia)."""
+    latest = w3.eth.block_number
+    start = _cache["log_cursor"] + 1
+    if start <= latest:
+        ev_map = _cache["ev_topics"]
+        chunk = 2000
+        for frm in range(start, latest + 1, chunk):
+            to = min(frm + chunk - 1, latest)
+            logs = w3.eth.get_logs({"address": c.address, "fromBlock": frm, "toBlock": to})
+            for lg in logs:
+                t0 = hx(lg["topics"][0]).lower() if lg.get("topics") else ""
+                name = ev_map.get(t0)
+                if not name:
+                    continue
+                try:
+                    ev = getattr(c.events, name)().process_log(lg)
+                    _cache["events"].append({
+                        "event": name,
+                        "args": dict(ev["args"]),
+                        "blockNumber": lg["blockNumber"],
+                        "txHash": hx(lg["transactionHash"]),
+                    })
+                except Exception:
+                    pass
+        _cache["log_cursor"] = latest
+    return _cache["events"]
+
+
+def _known_wallets(c, event_names=None):
+    seen, out = set(), []
+    def add(a):
+        if not a:
+            return
+        try:
+            x = Web3.to_checksum_address(a)
+        except Exception:
+            return
+        if x not in seen:
+            seen.add(x)
+            out.append(x)
+
+    if event_names is None:
+        try:
+            add(c.functions.owner().call())
+        except Exception:
+            pass
+    for ev in _sync_events(c):
+        if event_names and ev["event"] not in event_names:
+            continue
+        args = ev["args"]
+        add(args.get("wallet") or args.get("authority"))
+    for a in _local_accounts():
+        add(a)
+    return out
+
+
 @memo
 def all_patients(c):
     out = []
-    for a in w3.eth.accounts:
+    for a in _known_wallets(c, {"PatientRegistered"}):
         pid = c.functions.patientIdOf(a).call()
         if pid != ZERO32:
             out.append((a, pid))
@@ -396,7 +473,7 @@ def all_patients(c):
 @memo
 def all_entities(c):
     out = []
-    for a in w3.eth.accounts:
+    for a in _known_wallets(c, {"EntityRegistered"}):
         eid = c.functions.entityIdOf(a).call()
         if eid != ZERO32:
             out.append(entity_dict(c, eid))
@@ -560,8 +637,10 @@ def auth_logout(p: LogoutIn, response: Response):
 @app.get("/api/health")
 def health():
     c = contract()
+    is_local = "127.0.0.1" in RPC_URL or "localhost" in RPC_URL
     return {
-        "rpc": RPC_URL, "connected": True, "chainId": w3.eth.chain_id, "blockNumber": w3.eth.block_number,
+        "rpc": "local" if is_local else "sepolia-rpc", "connected": True,
+        "chainId": w3.eth.chain_id, "blockNumber": w3.eth.block_number,
         "contractAddress": c.address, "name": c.functions.name().call(), "symbol": c.functions.symbol().call(),
         "owner": c.functions.owner().call(), "consensus": "Proof of Authority",
     }
@@ -571,7 +650,7 @@ def health():
 def accounts():
     c = contract()
     out = []
-    for a in w3.eth.accounts:
+    for a in _known_wallets(c):
         info = dict(public_role_info(c, a))
         info["balance"] = float(w3.from_wei(w3.eth.get_balance(a), "ether"))
         info["nfts"] = c.functions.balanceOf(a).call()
@@ -614,7 +693,7 @@ def network():
     """Node (peran) dan garis izin akses pasien -> dokter/RS, untuk visual jaringan 3D."""
     c = contract()
     nodes, pats, ents = [], all_patients(c), all_entities(c)
-    for a in w3.eth.accounts:
+    for a in _known_wallets(c):
         info = public_role_info(c, a)
         if info["role"] != "none":
             nodes.append({"id": info["id"] or a, "address": a, "role": info["role"], "name": info["name"]})
@@ -625,28 +704,29 @@ def network():
 
 @memo
 def recent_txs(c, limit):
-    """Transaksi ke kontrak dari blok-blok terbaru (dibaca dari blok, bukan dari event)."""
-    out, n = [], w3.eth.block_number
-    scanned = 0
-    while n >= 0 and len(out) < limit and scanned < 400:
-        blk = w3.eth.get_block(n, full_transactions=True)
-        for tx in reversed(blk["transactions"]):
-            to = Web3.to_checksum_address(tx["to"]) if tx["to"] else None
-            if to is not None and to != c.address:
-                continue
-            rc = w3.eth.get_transaction_receipt(tx["hash"])
-            inp = bytes(tx["input"]).hex()
-            method = "deploy" if to is None else _cache["fn_sel"].get(inp[:8], "unknown")
-            sender = Web3.to_checksum_address(tx["from"])
-            out.append({
-                "hash": hx(tx["hash"]), "block": n, "method": method, "ok": rc.status == 1,
-                "from": sender, "fromName": public_role_info(c, sender, reveal=False)["name"], "gasUsed": rc.gasUsed,
-                "timestamp": ts(blk["timestamp"]),
-            })
-            if len(out) >= limit:
+    """Transaksi ke kontrak dari log event (aman dan cepat di Hardhat maupun Sepolia)."""
+    seen, hashes = set(), []
+    for ev in reversed(_sync_events(c)):
+        txh = ev["txHash"]
+        if txh not in seen:
+            seen.add(txh)
+            hashes.append((txh, ev["blockNumber"]))
+            if len(hashes) >= limit:
                 break
-        n -= 1
-        scanned += 1
+    out, blk_ts = [], {}
+    for txh, bn in hashes:
+        tx = w3.eth.get_transaction(txh)
+        rc = w3.eth.get_transaction_receipt(txh)
+        if bn not in blk_ts:
+            blk_ts[bn] = ts(w3.eth.get_block(bn)["timestamp"])
+        inp = bytes(tx["input"]).hex()
+        method = "deploy" if tx["to"] is None else _cache["fn_sel"].get(inp[:8], "unknown")
+        sender = Web3.to_checksum_address(tx["from"])
+        out.append({
+            "hash": txh, "block": bn, "method": method, "ok": rc.status == 1,
+            "from": sender, "fromName": public_role_info(c, sender, reveal=False)["name"], "gasUsed": rc.gasUsed,
+            "timestamp": blk_ts[bn],
+        })
     return out
 
 
@@ -1164,7 +1244,7 @@ def family(actor: str = Query(...)):
     links = []
     if me["role"] == "patient":
         pid = b32(me["id"])
-        for a in w3.eth.accounts:
+        for a in _known_wallets(c, {"FamilyGranted", "FamilyRequested"}):
             if a == actor:
                 continue
             l = c.functions.getFamilyLink(pid, a).call({"from": actor})
@@ -1203,3 +1283,21 @@ def verify(record_id: int):
     return {"exists": True, "recordId": record_id, "owner": owner,
             "metadata": c.functions.tokenURI(record_id).call(), "integrity": integrity,
             "contractAddress": c.address, "chainId": w3.eth.chain_id}
+
+
+# ---------------------------------------------------------
+# FRONTEND STATIC BUILD (mode 1-server online: FastAPI menyajikan frontend/dist)
+# ---------------------------------------------------------
+DIST_DIR = PROJECT_DIR / "frontend" / "dist"
+if (DIST_DIR / "index.html").is_file():
+    if (DIST_DIR / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=str(DIST_DIR / "assets")), name="assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa(full_path: str):
+        if full_path.startswith("api/") or full_path == "api":
+            raise HTTPException(status_code=404, detail={"code": "NotFound", "message": "Endpoint tidak ditemukan."})
+        target = (DIST_DIR / full_path).resolve()
+        if full_path and target.is_file() and str(target).startswith(str(DIST_DIR.resolve())):
+            return FileResponse(target)
+        return FileResponse(DIST_DIR / "index.html")

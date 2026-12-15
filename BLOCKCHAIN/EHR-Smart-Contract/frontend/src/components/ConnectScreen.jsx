@@ -13,9 +13,13 @@ const COPY = {
 
 // Ditampilkan sebagai ganti isi halaman selama MetaMask belum siap.
 export default function ConnectScreen() {
-  const { walletState, connect, switchNetwork, changeAccount, login, loginAs, walletBusy, walletError } = useApp()
-  const c = COPY[walletState] || COPY.disconnected
-  const action = walletState === 'wrongchain' ? { label: 'Pindah ke jaringan Hardhat', run: switchNetwork }
+  const { health, walletState, connect, switchNetwork, changeAccount, login, loginAs, walletBusy, walletError } = useApp()
+  const isSepolia = health?.chainId === 11155111
+  const netName = isSepolia ? 'Sepolia (chain ID 11155111)' : 'Hardhat Local (chain ID 31337, RPC http://127.0.0.1:8545)'
+  const c = walletState === 'wrongchain'
+    ? { title: 'Jaringan MetaMask salah', text: `MetaMask harus berada di jaringan ${netName}.` }
+    : (COPY[walletState] || COPY.disconnected)
+  const action = walletState === 'wrongchain' ? { label: isSepolia ? 'Pindah ke jaringan Sepolia' : 'Pindah ke jaringan Hardhat', run: switchNetwork }
     : walletState === 'unknown' ? { label: 'Ganti akun di MetaMask', run: changeAccount }
     : walletState === 'login' ? { label: 'Tanda tangani di MetaMask', run: () => login() }
     : walletState === 'checking' ? null

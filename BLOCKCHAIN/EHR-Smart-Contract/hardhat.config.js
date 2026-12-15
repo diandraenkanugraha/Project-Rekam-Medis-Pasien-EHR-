@@ -1,3 +1,4 @@
+require("dotenv").config();
 require("@nomicfoundation/hardhat-ethers");
 
 // SMTChecker (Modul 13) hanya aktif bila variabel lingkungan SMT=1, supaya kompilasi dan uji harian tetap cepat.
@@ -30,5 +31,14 @@ module.exports = {
       url: "http://127.0.0.1:8545",
       chainId: 31337,
     },
+    ...(process.env.SEPOLIA_RPC_URL
+      ? {
+          sepolia: {
+            url: process.env.SEPOLIA_RPC_URL,
+            chainId: 11155111,
+            accounts: process.env.DEPLOYER_PRIVATE_KEY ? [process.env.DEPLOYER_PRIVATE_KEY] : [],
+          },
+        }
+      : {}),
   },
 };
