@@ -403,16 +403,38 @@ def _local_accounts():
         return []
 
 
+_logs_w3 = None
+
+
+def _fetch_logs(address, frm, to):
+    """Ambil log kontrak; jika RPC utama (mis. Alchemy Free Tier) membatasi range blok, fallback ke PublicNode Sepolia."""
+    global _logs_w3
+    try:
+        return w3.eth.get_logs({"address": address, "fromBlock": frm, "toBlock": to})
+    except Exception:
+        if w3.eth.chain_id == 11155111:
+            if _logs_w3 is None:
+                _logs_w3 = Web3(Web3.HTTPProvider("https://ethereum-sepolia-rpc.publicnode.com", request_kwargs={"timeout": 15}))
+            try:
+                return _logs_w3.eth.get_logs({"address": address, "fromBlock": frm, "toBlock": to})
+            except Exception:
+                pass
+        out = []
+        for s in range(frm, to + 1, 10):
+            out.extend(w3.eth.get_logs({"address": address, "fromBlock": s, "toBlock": min(s + 9, to)}))
+        return out
+
+
 def _sync_events(c):
     """Ambil log event kontrak secara inkremental (aman untuk batas range RPC gratis Sepolia)."""
     latest = w3.eth.block_number
     start = _cache["log_cursor"] + 1
     if start <= latest:
         ev_map = _cache["ev_topics"]
-        chunk = 2000
+        chunk = 5000
         for frm in range(start, latest + 1, chunk):
             to = min(frm + chunk - 1, latest)
-            logs = w3.eth.get_logs({"address": c.address, "fromBlock": frm, "toBlock": to})
+            logs = _fetch_logs(c.address, frm, to)
             for lg in logs:
                 t0 = hx(lg["topics"][0]).lower() if lg.get("topics") else ""
                 name = ev_map.get(t0)
