@@ -305,11 +305,16 @@ def ts(t):
 # Begitu ada transaksi baru (hash blok terbaru berubah), cache otomatis tidak berlaku lagi.
 # ---------------------------------------------------------
 _memo = {}
+_stamp = [0.0, None]
 
 
 def memo(fn):
     def wrap(c, *args):
-        stamp = bytes(w3.eth.get_block("latest")["hash"])
+        now = time.time()
+        if not _memo or _stamp[1] is None or now - _stamp[0] > 3.0:
+            _stamp[1] = bytes(w3.eth.get_block("latest")["hash"])
+            _stamp[0] = now
+        stamp = _stamp[1]
         key = (fn.__name__, c.address, args)
         hit = _memo.get(key)
         if hit and hit[0] == stamp:
@@ -399,6 +404,8 @@ def family_patients(c, a):
 
 def _local_accounts():
     try:
+        if w3.eth.chain_id == 11155111:
+            return []
         return [Web3.to_checksum_address(a) for a in w3.eth.accounts]
     except Exception:
         return []
@@ -704,14 +711,18 @@ def health():
     }
 
 
+@memo
+def _wallet_balances(c, a):
+    return float(w3.from_wei(w3.eth.get_balance(a), "ether")), c.functions.balanceOf(a).call()
+
+
 @app.get("/api/accounts")
 def accounts():
     c = contract()
     out = []
     for a in _known_wallets(c):
         info = dict(public_role_info(c, a))
-        info["balance"] = float(w3.from_wei(w3.eth.get_balance(a), "ether"))
-        info["nfts"] = c.functions.balanceOf(a).call()
+        info["balance"], info["nfts"] = _wallet_balances(c, a)
         out.append(info)
     return out
 
