@@ -20,6 +20,7 @@ import os
 import re
 import secrets
 import time
+import urllib.request
 from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from pathlib import Path
@@ -406,19 +407,54 @@ def _local_accounts():
 _logs_w3 = None
 
 
+def _fetch_blockscout_logs(address, frm, to):
+    """Ambil log kontrak dari Blockscout Sepolia (mendukung range blok besar tanpa batas 10-blok RPC gratis)."""
+    url = (
+        f"https://eth-sepolia.blockscout.com/api"
+        f"?module=logs&action=getLogs&fromBlock={frm}&toBlock={to}&address={address}"
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "MediChain-EHR/1.0"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    if payload.get("status") != "1":
+        # status "0" dengan message "No records found" berarti memang belum ada log di rentang ini.
+        if "no records" in str(payload.get("message", "")).lower():
+            return []
+        raise RuntimeError(f"Blockscout error: {payload.get('message')}")
+    out = []
+    for lg in payload.get("result") or []:
+        out.append({
+            "address": Web3.to_checksum_address(lg["address"]),
+            "topics": [t for t in (lg.get("topics") or []) if t],
+            "data": lg.get("data") or "0x",
+            "blockNumber": int(lg["blockNumber"], 16) if isinstance(lg["blockNumber"], str) else int(lg["blockNumber"]),
+            "transactionHash": lg["transactionHash"],
+            "logIndex": int(lg["logIndex"], 16) if isinstance(lg.get("logIndex"), str) else int(lg.get("logIndex", 0)),
+            "transactionIndex": int(lg["transactionIndex"], 16) if isinstance(lg.get("transactionIndex"), str) else int(lg.get("transactionIndex", 0)),
+            "blockHash": "0x" + "00" * 32,
+        })
+    return out
+
+
 def _fetch_logs(address, frm, to):
-    """Ambil log kontrak; jika RPC utama (mis. Alchemy Free Tier) membatasi range blok, fallback ke PublicNode Sepolia."""
+    """Ambil log kontrak; di Sepolia fallback ke Blockscout jika RPC utama membatasi range blok."""
     global _logs_w3
     try:
         return w3.eth.get_logs({"address": address, "fromBlock": frm, "toBlock": to})
     except Exception:
         if w3.eth.chain_id == 11155111:
+            try:
+                return _fetch_blockscout_logs(address, frm, to)
+            except Exception:
+                pass
             if _logs_w3 is None:
                 _logs_w3 = Web3(Web3.HTTPProvider("https://ethereum-sepolia-rpc.publicnode.com", request_kwargs={"timeout": 15}))
             try:
                 return _logs_w3.eth.get_logs({"address": address, "fromBlock": frm, "toBlock": to})
             except Exception:
                 pass
+        if to - frm > 200:
+            raise ApiError("Gagal mengambil log event dari RPC Sepolia (rentang blok terlalu besar untuk fallback).", "NoRpc", 503)
         out = []
         for s in range(frm, to + 1, 10):
             out.extend(w3.eth.get_logs({"address": address, "fromBlock": s, "toBlock": min(s + 9, to)}))
@@ -431,7 +467,7 @@ def _sync_events(c):
     start = _cache["log_cursor"] + 1
     if start <= latest:
         ev_map = _cache["ev_topics"]
-        chunk = 5000
+        chunk = 50000 if w3.eth.chain_id == 11155111 and (latest - start) > 10 else 5000
         for frm in range(start, latest + 1, chunk):
             to = min(frm + chunk - 1, latest)
             logs = _fetch_logs(c.address, frm, to)
@@ -450,7 +486,7 @@ def _sync_events(c):
                     })
                 except Exception:
                     pass
-        _cache["log_cursor"] = latest
+            _cache["log_cursor"] = to
     return _cache["events"]
 
 
